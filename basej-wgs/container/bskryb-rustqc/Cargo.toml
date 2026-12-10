@@ -1,6 +1,6 @@
 [package]
 name = "bskryb-rustqc"
-version = "0.1.5"
+version = "0.1.7"
 edition = "2021"
 description = "Single-pass DNA QC metrics from BAM, a Rust rewrite of the Sentieon/Picard AlignmentStat + InsertSize metrics used by basej-dnaqc. Follows rewrites.bio principles."
 license = "GPL-3.0-or-later"

@@ -15,7 +15,7 @@ an open-source Rust toolchain. See [Migrating from 1.x](#migrating-from-1x).
 - Cap each biosample at `--max_total_reads` (default 1 B reads) with **SeqKit** (FASTQ) or
   **samtools** (CRAM); biosamples under the cap use all reads. See [Read subsampling](#read-subsampling)
 - Align, mark duplicates, coordinate-sort, index and collect QC metrics in one fused
-  step: **minibwa-rs** (BWA-MEM-lineage aligner) | **dupblaster** (Picard
+  step: **bwa-mem3** (bwa-mem2-derived; reproduces BWA-MEM alignments) | **dupblaster** (Picard
   MarkDuplicates algorithm) | **bam-insort** (in-memory sort + BAI) | **bskryb-qc**
   (single-pass alignment, insert-size, WGS-coverage, quality-yield and GC-bias metrics)
 - Ultima CRAMs are not realigned: QC metrics come straight from the vendor CRAM and its
@@ -34,7 +34,7 @@ Dockerfiles in [`container/`](container/). Picard and MultiQC come from public
 
 ## Requirements
 
-- Java 17+ and [Nextflow](https://www.nextflow.io/) 25.10.x
+- Java 17+ and [Nextflow](https://www.nextflow.io/) 26.04.0 or newer
 - Docker (with the `buildx` plugin)
 - AWS CLI, if your inputs or references are on S3
 
@@ -51,13 +51,13 @@ cat container/_build_logs/SUMMARY.log    # every line should read OK
 ```
 
 This builds the `basejumper_*` images referenced in `nextflow.config` (SeqKit,
-samtools, minibwa-rustqc, bskryb-rustqc, Parquet/metrics and R plotting images).
+samtools, bwamem3-rustqc, bskryb-rustqc, Parquet/metrics and R plotting images).
 The Rust images compile from source and take a few minutes each.
 
 ## Resources
 
 The fused alignment step requests 62 CPUs / 240 GB for WGS and 16 CPUs / 60 GB for
-exome. The aligner needs about 7.2 GB for the GRCh38 index, and the in-memory sort
+exome. The aligner needs about 11 GB for the GRCh38 index, and the in-memory sort
 uses a quarter of the task memory before it spills to disk. On a smaller machine,
 cap the requests:
 
@@ -74,13 +74,14 @@ point `--genomes_base` at it. Under
 
 | File | Used for |
 |---|---|
-| `GATK_bundle/Sequence/minibwa/genome.mbw`, `genome.l2b` | minibwa-rs alignment index |
+| `GATK_bundle/Sequence_bwamem2/genome.fa.{bwt.2bit.64,pac,ann,amb}` | bwa-mem3 alignment index (the BWA-MEM2 index, read as-is) |
+| `GATK_bundle/Sequence/genome.fa.alt` | ALT contig list (`--bwamem3_alt none` aligns ALT-unaware) |
 | `GATK_bundle/Sequence/genome.fa`, `.fai`, `.dict` | GC bias, CRAM decoding, Picard |
 | base-metrics and WGS-coverage intervals (`genomes.config`) | alignment and coverage metrics |
 | `GATK_bundle/gcbias_windows/gcwin_basemetrics_w100.txt` | precomputed GC-bias windows |
 | exome panel target/bait interval lists (`genomes.config`) | exome mode |
 
-Only **GRCh38** is supported in v2.
+Genomes: GRCh38, GRCm39. See [Running on mouse (GRCm39)](#running-on-mouse-grcm39).
 
 # Input
 
@@ -121,7 +122,7 @@ nextflow run main.nf \
 | `--input_csv` | (required) | Input CSV (see [Input](#input)) |
 | `--outputDir` | `results` | Output directory |
 | `--genomes_base` | `s3://bioskryb-shared-data` | Root of the reference bundle |
-| `--genome` | `GRCh38` | Reference genome (GRCh38 only) |
+| `--genome` | `GRCh38` | Reference genome: `GRCh38` or `GRCm39` |
 | `--mode` | `wgs` | `wgs` or `exome` |
 | `--exome_panel` | `xGen Exome Hyb Panel v2` | Exome panel: `xGen Exome Hyb Panel v2`, `TruSight One`, `TWIST`, `Agilent Clinical Exome`, `Twist Exome 2.0`, `xGen Pan-Cancer Hybridization Panel`, `Twist Alliance CNTG Hereditary Oncology Panel` |
 | `--target_intervals` | panel default | Custom exome target interval list |
@@ -131,9 +132,35 @@ nextflow run main.nf \
 | `--platform` | `ILLUMINA` | Read-group platform tag for FASTQ input |
 | `--run_gcbias` | `true` | Compute GC-bias metrics |
 | `--publish_bam` | `true` | Publish the deduplicated BAM + BAI |
-| `--genome_territory` | GRCh38 value | Non-N reference bases for WGS coverage metrics |
+| `--genome_territory` | value for `--genome` | Non-N reference bases for WGS coverage metrics (from `genomes.config`) |
 | `--workspace`, `--workflow_id`, `--dataset_id` | | Labels used in output paths and tables |
 | `--max_cpus`, `--max_memory` | | Per-task resource caps |
+
+## Running on mouse (GRCm39)
+
+The GRCm39 bundle lives under `<genomes_base>/genomes/Mus_musculus/NCBI/GRCm39/`, with the
+same files as GRCh38 (no ALT list). For exome, pass `--exome_panel TWIST`: the default
+xGen panel has no GRCm39 entry.
+
+```
+# Whole genome
+nextflow run main.nf \
+  --input_csv input.csv \
+  --genome GRCm39 \
+  --genomes_base /path/to/genomes \
+  --outputDir results
+
+# Exome (Twist Mouse Exome)
+nextflow run main.nf \
+  --input_csv input.csv \
+  --genome GRCm39 \
+  --genomes_base /path/to/genomes \
+  --mode exome --exome_panel TWIST \
+  --outputDir results
+```
+
+Note: QC scoring thresholds are calibrated on human data, and mouse coverage metrics use
+chr1-19, X, Y and M where human uses chr1-22, so `pct_Nx` is not directly comparable to human.
 
 # Read subsampling
 
@@ -169,25 +196,25 @@ Under `--outputDir` (`<ws>` = `--workspace`, `<wf>` = `--workflow_id`,
 | `workflow_outputs/<ws>/<wf>/qc_plots/` | QC composition plot and score tables |
 | `workflow_outputs/<ws>/<wf>/execution_info/tool_mqc_versions.yml` | Tool and container versions |
 | `tables/<mode>qc_summary/...` | Per-biosample QC Parquet |
-| `bam/<ws>/dna/tool=minibwa-rs/pipeline=wgsqc/` | Duplicate-marked BAMs + BAI (`--publish_bam`) |
+| `bam/<ws>/dna/tool=bwa-mem3/pipeline=wgsqc/workflow_id=<wf>/` | Duplicate-marked BAMs + BAI (`--publish_bam`) |
 
 # Migrating from 1.x
 
 | | 1.x | 2.0 |
 |---|---|---|
-| Aligner | BWA-MEM2 (or Sentieon) | minibwa-rs |
+| Aligner | BWA-MEM2 (or Sentieon) | bwa-mem3 (same `-M -Y` flags) |
 | Duplicates | samtools markdup `-r` (removed) | dupblaster (flagged with 0x400, kept in the BAM) |
 | Metrics | Picard / Sentieon | bskryb-qc single pass (Picard CollectHsMetrics in exome mode) |
 | `--pipeline_tool` | `opensource` / `sentieon` | removed (single implementation) |
 | `--architecture` | `arm` / `x86` | x86 only |
-| Genomes | GRCh38, GRCm39 | GRCh38 |
-| BAM output path | `bam/<ws>/dna/tool=bwa-mem2/pipeline=wgsqc/` | `bam/<ws>/dna/tool=minibwa-rs/pipeline=wgsqc/` |
-| Reference bundle | BWA-MEM2 index | **adds** the minibwa index and GC-bias windows (see [Reference Data](#reference-data)) |
+| Genomes | GRCh38, GRCm39 | GRCh38, GRCm39 |
+| BAM output path | `bam/<ws>/dna/tool=bwa-mem2/pipeline=wgsqc/` | `bam/<ws>/dna/tool=bwa-mem3/pipeline=wgsqc/workflow_id=<wf>/` |
+| Reference bundle | BWA-MEM2 index | same BWA-MEM2 index; **adds** the ALT list and GC-bias windows (see [Reference Data](#reference-data)) |
 
 QC verdicts and the WGS/WES summary schemas matched 1.x (Sentieon) on our benchmark
 biosamples. Known metric differences:
 
-- Optical duplicates are not detected, so the optical-duplicate fields are 0.
+- `pct_adapter` is not measured and is reported empty.
 - Insert-size metrics are empty for single-end (Ultima) data.
 - Alignment-derived rates drift slightly because of the new aligner.
 

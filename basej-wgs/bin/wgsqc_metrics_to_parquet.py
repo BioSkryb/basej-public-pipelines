@@ -7,6 +7,7 @@ scoring details are logged but are intentionally not added to the shared Iceberg
 """
 import argparse
 import json
+import math
 import os
 
 import pandas as pd
@@ -22,8 +23,7 @@ S = pa.string()
 I = pa.int64()
 F = pa.float64()
 
-# Physical contract observed in the canonical basej-wgs connector Parquet. Keep names,
-# order, and types stable: the lakehouse table is shared by Sentieon and Rust producers.
+# Physical contract of the shared lakehouse table: keep names, order, and types stable.
 WGSQC_SCHEMA = pa.schema([
     pa.field("biosample", S),
     pa.field("dataset_id", S),
@@ -165,6 +165,7 @@ def parse_dupblaster(path):
 
     mapped_pairs = duplicate_pairs = estimated_library_size = 0
     fraction_numerator = fraction_denominator = 0.0
+    libraries = len(rows) - 1
     for row in rows[1:]:
         pairs = value(row, "mapped_pairs", int)
         mapped_pairs += pairs
@@ -181,7 +182,59 @@ def parse_dupblaster(path):
         "pct_duplication": (
             fraction_numerator / fraction_denominator if fraction_denominator else 0.0
         ),
+        # Not a schema field (dropped when the canonical row is built); tells main()
+        # whether the per-sample optical count can be applied to a single library.
+        "_dupblaster_libraries": libraries,
     }
+
+
+def picard_library_size(read_pairs, unique_read_pairs):
+    """Picard DuplicationMetrics.estimateLibrarySize (Lander-Waterman, 40-step bisection).
+
+    Picard MarkDuplicates and Sentieon Dedup call it with
+    (READ_PAIRS_EXAMINED - READ_PAIR_OPTICAL_DUPLICATES, READ_PAIRS_EXAMINED - READ_PAIR_DUPLICATES);
+    dupblaster omits the optical subtraction, which underestimates the library size.
+    Returns None where Picard returns null (no non-optical duplicates) or would throw.
+    """
+    duplicates = read_pairs - unique_read_pairs
+    if read_pairs <= 0 or duplicates <= 0 or unique_read_pairs <= 0:
+        return None
+
+    def f(x, c, n):
+        return c / x - 1 + math.exp(-n / x)
+
+    lo, hi = 1.0, 100.0
+    if f(lo * unique_read_pairs, unique_read_pairs, read_pairs) < 0:
+        return None
+    while f(hi * unique_read_pairs, unique_read_pairs, read_pairs) > 0:
+        hi *= 10.0
+    for _ in range(40):
+        r = (lo + hi) / 2.0
+        u = f(r * unique_read_pairs, unique_read_pairs, read_pairs)
+        if u == 0:
+            break
+        if u > 0:
+            lo = r
+        else:
+            hi = r
+    return int(unique_read_pairs * (lo + hi) / 2.0)
+
+
+def optical_adjusted_library_size(dedup, optical):
+    """Sentieon/Picard ESTIMATED_LIBRARY_SIZE from dupblaster counts + bskryb-qc optical dups.
+
+    Only for single-library dupblaster stats with a non-zero optical count: the optical
+    count is per sample, so it cannot be split across libraries. Otherwise the dupblaster
+    value is kept unchanged (with optical == 0 the two formulas are identical anyway).
+    """
+    current = dedup.get("estimated_library_size")
+    if dedup.get("_dupblaster_libraries") != 1 or not optical or optical <= 0:
+        return current
+    pairs = int(dedup.get("read_pairs_examined") or 0)
+    dups = int(dedup.get("read_pair_duplicates") or 0)
+    if optical > dups:
+        return current
+    return picard_library_size(pairs - optical, pairs - dups)
 
 
 HS_FLOAT_FIELDS = {
@@ -211,8 +264,8 @@ HS_INT_FIELDS = {
 def parse_hsmetrics(path):
     """Target-capture fields from Picard CollectHsMetrics (exome mode).
 
-    Same field mapping as basej-wgs's WGS_QC_METRICS_TO_PARQUET. Picard writes '?' for an
-    undefined value (e.g. FOLD_80_BASE_PENALTY with zero target coverage), mapped to null.
+    Picard writes '?' for an undefined value (e.g. FOLD_80_BASE_PENALTY with zero target
+    coverage), mapped to null.
     Missing/empty file -> {} so the caller can fail loudly."""
     if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
         return {}
@@ -244,8 +297,8 @@ def parse_flagstat(path):
     """Duplication from the existing 0x400 flags via `samtools flagstat` (CRAM path).
 
     Pre-aligned Ultima CRAMs arrive with duplicates already marked by the vendor demux, so
-    no dupblaster stats exist. Same derivation as basej-wgs's flagstat fallback:
-    PERCENT_DUPLICATION = primary duplicates / primary mapped (QC-pass counts)."""
+    no dupblaster stats exist. PERCENT_DUPLICATION = primary duplicates / primary mapped
+    (QC-pass counts)."""
     if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
         return {}
     primary = primary_dup = primary_mapped = 0
@@ -338,7 +391,7 @@ def main():
     insert = metrics.get("insert_size", {})
     if not insert.get("READ_PAIRS"):
         # Single-end input (Ultima CRAM) has no insert-size distribution; report the
-        # insert_* fields as null rather than 0, as basej-wgs does for its CRAM path.
+        # insert_* fields as null rather than 0.
         insert = {}
     quality = metrics.get("quality_yield", {})
     gc = metrics.get("gcbias", {})
@@ -346,9 +399,8 @@ def main():
     exome = args.mode == "exome"
     prefix = "wes" if exome else "wgs"
     if exome:
-        # WGS-style coverage is not part of exome QC (basej-wgs skips WgsMetricsAlgo in
-        # exome mode); the pct_Nx/mean coverage block stays null and target coverage
-        # comes from CollectHsMetrics instead.
+        # Exome QC has no WGS-style coverage block (pct_Nx / mean coverage stay null);
+        # target coverage comes from CollectHsMetrics instead.
         coverage = {}
     else:
         require_coverage(coverage, args.sample)
@@ -378,7 +430,9 @@ def main():
         "mean_read_length": pair["MEAN_READ_LENGTH"],
         "pct_reads_aligned_in_pairs": pair["PCT_READS_ALIGNED_IN_PAIRS"],
         "pct_chimeras": pair["PCT_CHIMERAS"],
-        "pct_adapter": pair.get("PCT_ADAPTER", 0.0),
+        # bskryb-qc does not measure adapter content, so the key is absent: report null
+        # (not measured) rather than 0.0, which reads as "measured, no adapter".
+        "pct_adapter": pair.get("PCT_ADAPTER"),
         "strand_balance": pair["STRAND_BALANCE"],
         "sentieon_total_bases": quality.get("TOTAL_BASES", 0),
         "sentieon_q20_rate": quality.get("PCT_Q20", 0.0),
@@ -444,10 +498,13 @@ def main():
     summary["read_pair_optical_duplicates"] = int(
         metrics.get("optical", {}).get("read_pair_optical_duplicates", 0)
     )
+    if "_dupblaster_libraries" in dedup:
+        summary["estimated_library_size"] = optical_adjusted_library_size(
+            dedup, summary["read_pair_optical_duplicates"]
+        )
 
-    # Theoretical het-SNP sensitivity. Both histograms were added to bskryb-qc alongside
-    # this code, so a JSON from an older image simply leaves the two fields null rather
-    # than failing the run -- a resume that mixes image generations must not die here.
+    # Theoretical het-SNP sensitivity. A JSON from a bskryb-qc image without the depth /
+    # quality histograms leaves both fields null rather than failing the run.
     sensitivity = het_sensitivity.het_snp_sensitivity(
         coverage.get("DEPTH_HISTOGRAM"), quality.get("QUALITY_HISTOGRAM")
     )

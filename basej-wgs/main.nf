@@ -1,25 +1,29 @@
 nextflow.enable.dsl=2
+include { validateParameters } from 'plugin/nf-schema'
 
 // ============================================================================
-// BASEJ-WGSQC: Rust WGS QC (rewrites.bio rewrite of the basej-wgs FASTQ path)
+// BASEJ-WGSQC: WGS/WES QC from FASTQ or pre-aligned Ultima CRAM
 // ============================================================================
-// End-to-end FASTQ -> wgsqc_summary Parquet, mirroring the concept proven in
-// basej-dnaqc but targeting the WGS QC metric set (full-genome coverage) that
-// basej-wgs collects with the Sentieon driver:
-//
 //   MERGE_MULTILANE_FASTQ (opt) -> SEQKIT_SAMPLE (opt subsample)
-//     -> ALIGN_DEDUP_QC (minibwa-rs | dupblaster | bam-insort + bskryb-qc metrics,
-//        one fused task; BAM is optionally published after local QC; WgsMetrics coverage)
-//     -> WGSQC_METRICS_TO_PARQUET (wgsqc_summary Parquet, identical Athena schema)
+//     -> ALIGN_DEDUP_QC (bwa-mem3 | dupblaster | bam-insort, then bskryb-qc)
+//     -> WGSQC_METRICS_TO_PARQUET (wgsqc_summary Parquet)
 //
-// Unlike basej-dnaqc there is NO fastp step (the basej-wgs FASTQ path does not
-// trim), and coverage is reported over the full-genome wgs intervals with a
-// supplied GENOME_TERRITORY (--genome-territory).
-//
-// Alignment uses minibwa (BWA-MEM lineage, Rust): NEON on ARM/Graviton by default,
-// with an SSE x86 image available for controlled parity runs. Reproduces run
-// 1OSLCIDVxdn8WE (BioSkryb/Development, basej-wgs).
+// No trimming step. WGS coverage is reported over the wgs intervals using the
+// supplied genome_territory.
 // ============================================================================
+
+// Fused-image versions whose bskryb-qc supports --sentieon-parity; older bskryb-qc
+// exits on an unknown flag.
+def parityFusedVersions() {
+    return ['0.1.2']
+}
+
+// bskryb-qc --sentieon-parity (Sentieon definitions for QualityYield, insert size and
+// GC bias), only when enabled AND supported by the image.
+def sentieonParityArg() {
+    return (params.sentieon_parity_metrics && params.fused_container_version in parityFusedVersions())
+        ? "--sentieon-parity" : ""
+}
 
 // ============================================================================
 // PROCESS: MERGE_MULTILANE_FASTQ — cat multi-lane R1s / R2s for one biosample
@@ -29,8 +33,7 @@ process MERGE_MULTILANE_FASTQ {
     tag "${sample_name}"
 
     // Lanes are staged under fixed names and concatenated in CSV order, so merged R1/R2
-    // stay pair-synchronised regardless of the original file names (the previous
-    // `cat *R1*` glob depended on "R1"/"R2" appearing in the lane file names).
+    // stay pair-synchronised regardless of the original file names.
     input:
     tuple val(sample_name), path(r1_files, stageAs: 'lane_R1_*.fastq.gz'), path(r2_files, stageAs: 'lane_R2_*.fastq.gz')
 
@@ -51,9 +54,8 @@ process MERGE_MULTILANE_FASTQ {
 
 // ============================================================================
 // PROCESS: SEQKIT_SAMPLE — optional subsample + raw read count (total_reads)
-//   By default (skip_subsampling=false) caps each biosample at max_total_reads reads
-//   across both mates with seqkit proportion sampling, same as cloud basej-wgs.
-//   Samples under the cap, or all samples with skip_subsampling=true, pass through.
+//   Caps each biosample at max_total_reads (both mates) unless skip_subsampling=true;
+//   samples under the cap pass through.
 //   Always emits read_counts.txt: line1=TOTAL_READS(raw), line2=FINAL_READS.
 // ============================================================================
 process SEQKIT_SAMPLE {
@@ -65,10 +67,8 @@ process SEQKIT_SAMPLE {
     val(skip_subsampling)
 
     output:
-    // Only written when the sample is actually subsampled. Otherwise SUBSAMPLED=false
-    // and main.nf hands the ORIGINAL reads to ALIGN_DEDUP_QC. The old `cp` of the full
-    // FASTQ pair doubled this task's disk footprint and failed on bulk samples
-    // ("No space left on device", run cbdCpg3HVh0OL).
+    // Only written when the sample is subsampled (SUBSAMPLED=true); otherwise the
+    // original reads go straight to ALIGN_DEDUP_QC, avoiding a full FASTQ copy.
     tuple val(sample_name), path("${sample_name}_subsampled_R*.fastq.gz"), emit: reads, optional: true
     tuple val(sample_name), env('SUBSAMPLED'), emit: decision
     tuple val(sample_name), path("${sample_name}_read_counts.txt"), emit: read_counts
@@ -122,23 +122,20 @@ process SEQKIT_SAMPLE {
 
 // ============================================================================
 // PROCESS: ALIGN_DEDUP_QC — FUSED align + mark-duplicates + coordinate sort + QC
-//   minibwa-rs (BWA-MEM lineage) -> dupblaster (streaming dedup) -> bam-insort
-//   (in-RAM coordinate sort + BAI), then bskryb-qc metrics on the LOCAL BAM in the
-//   same task.
-//
-//   Fusing ALIGN_DEDUP and RUSTQC_METRICS avoids staging the full-depth BAM into a
-//   second metrics task and lets bskryb-qc use all task CPUs. By default the BAM is
-//   deleted after QC; publish_bam=true retains it as an optional reusable output.
-//
-//   Scoring -A1 -B4 -O6 -E1 matches BWA-MEM (Sentieon) for concordance. The fused task
-//   bundles minibwa-rs + dupblaster + bam-insort + samtools + bskryb-qc in one image.
+//   bwa-mem3 | dupblaster (streaming dedup) | bam-insort (in-RAM sort + BAI), then
+//   bskryb-qc on the local BAM in the same task, so the full-depth BAM is never staged
+//   into a second task. The BAM is deleted after QC unless publish_bam=true.
+//   bwa-mem3 uses Sentieon's `-M -Y` with default scoring; an optional <index>.alt
+//   (bwamem3_alt) makes it ALT-aware.
 // ============================================================================
 process ALIGN_DEDUP_QC {
     tag "${sample_name}"
 
     input:
     tuple val(sample_name), path(reads)
-    tuple path(idx_mbw), path(idx_l2b)
+    // index_name: index prefix basename (genome.fa); index_files: .bwt.2bit.64/.pac/.ann/.amb.
+    // alt_file: ALT contig list, or assets/NO_FILE.alt (not ALT-aware).
+    tuple val(index_name), path(index_files, stageAs: 'aln_index/*'), path(alt_file)
     val(platform)
     path(base_intervals)
     // Own subdir: in exome mode this is the same file as base_intervals (name collision).
@@ -153,34 +150,41 @@ process ALIGN_DEDUP_QC {
     tuple val(sample_name), path("${sample_name}.bam"), path("${sample_name}.bam.bai"), emit: bam, optional: true
 
     script:
-    def prefix = idx_mbw.baseName
-    // minibwa (the long pole) gets all cpus. bam-insort buffers the incoming stream
-    // during alignment (its BGZF-decode threads idle-wait on the pipe), then does its
-    // parallel in-RAM sort + multithreaded BGZF write + BAI after alignment finishes,
-    // so both phases can use all cpus without meaningful overlap/oversubscription.
+    def prefix = "aln_index/${index_name}"
+    // bwa-mem3 reads <prefix>.alt; stage the ALT list next to the index under that name.
+    def alt_link = alt_file.name != 'NO_FILE.alt'
+        ? "ln -sf ../${alt_file.name} ${prefix}.alt"
+        : ""
+    // bam-insort only buffers while the aligner runs and sorts after it finishes, so
+    // both phases can use all cpus without meaningful oversubscription.
     def threads = Math.max(1, task.cpus as int)
-    // bam-insort record budget. Kept CONSERVATIVE (~25% of task memory): the parallel
-    // region-bucket sort gets its speedup from parallelism, NOT from holding everything
-    // in RAM, so a smaller budget just spills more (cheap sequential I/O) and stays well
-    // clear of the cgroup limit. Headroom is needed for the concurrent minibwa (~11 GB)
-    // + dupblaster (~7 GB) upstream in the pipe, phase-2 parallel bucket loads, and
-    // allocator overhead (real RSS ran ~1.5x the counted budget, which OOM-killed a
-    // 55 GB budget on the 110 GB box). 0.25 * 110 GB => ~27 GB counted, ~40 GB real.
+    def read_group = "@RG\\tID:${sample_name}\\tSM:${sample_name}\\tPL:${platform}"
+    // -M -Y as Sentieon (shorter split hits secondary, soft-clipped supplementaries).
+    // -K pins the batch so output does not depend on -t (insert-size stats are estimated
+    // per batch); it is below Sentieon's 2.5e9 to bound RAM. No -a: it emits all alignments.
+    def align_cmd = "bwa-mem3 mem --bam=0 -M -Y -K ${params.bwamem3_batch_bases} -t ${threads} -R \"${read_group}\" ${prefix} ${reads[0]} ${reads[1]}"
+    // bam-insort record budget, ~25% of task memory: the parallel sort gains from
+    // parallelism, not RAM, and headroom is needed for bwa-mem3 + dupblaster upstream
+    // and allocator overhead (real RSS runs ~1.5x the counted budget).
     def insort_mem_gb = Math.max(4, ((task.memory.toGiga() as long) * 0.25) as int)
-    // Many small genomic buckets keep bam-insort's phase-2 memory bounded: each worker
-    // loads ONE whole bucket to sort it, so peak phase-2 RAM ~= threads * (data/buckets).
-    // With ~245 GB of records (minibwa -a emits secondaries -> ~2 records/template),
-    // 4096 buckets => ~60 MB/bucket => ~4 GB across 62 workers. (512 buckets OOM-killed
-    // phase 2: ~480 MB/bucket * 62 ~= 30 GB + allocator bloat.)
+    // Each bam-insort worker loads one whole bucket, so peak phase-2 RAM ~= threads *
+    // (data / buckets); 4096 buckets keeps it at a few GB across 62 workers.
     def insort_buckets = 4096
     // WGS-style coverage block only in wgs mode; exome target coverage comes from
     // Picard CollectHsMetrics (bskryb-qc omits the coverage block without a territory).
     def territory = (params.mode != 'exome' && params.genome_territory) ? "--genome-territory ${params.genome_territory}" : ""
-    // Exome targets are ~150 bp, so admit reads that OVERLAP a target (Sentieon/Picard
-    // --interval semantics); start-in-target dropped ~40% of on-target reads.
+    // Exome targets are ~150 bp, so admit reads that OVERLAP a target (Picard
+    // --interval semantics) rather than only reads starting in one.
     def overlap_arg = params.mode == 'exome' ? "--interval-overlap" : ""
     def ref_arg = reference.name != 'NO_FILE' ? "--reference ${reference}" : ""
     def gcwin_arg = gc_windows.name != 'NO_FILE.gcwin' ? "--gc-windows ${gc_windows}" : ""
+    // Leading space is part of the value so the rendered script (and the -resume hash)
+    // is unchanged when parity is off.
+    def parity_arg = sentieonParityArg() ? " ${sentieonParityArg()}" : ""
+    // qc_default_malloc_arenas: run bskryb-qc with glibc's default malloc arenas instead
+    // of the MALLOC_ARENA_MAX=2 used for the align/sort pipe, under which its workers
+    // serialise on malloc locks. Results are unchanged. Empty when off.
+    def qc_env = params.qc_default_malloc_arenas ? "env -u MALLOC_ARENA_MAX " : ""
     """
     set -euo pipefail
     export TMPDIR=\$PWD
@@ -188,7 +192,7 @@ process ALIGN_DEDUP_QC {
     # small record allocations, the default (8 * ncpu) arenas retain freed memory and
     # bloat RSS. MALLOC_ARENA_MAX=2 keeps RSS close to live memory.
     export MALLOC_ARENA_MAX=2
-    # minibwa-rs (align) | dupblaster (streaming dedup) | bam-insort (parallel region-
+    # bwa-mem3 (align) | dupblaster (streaming dedup) | bam-insort (parallel region-
     # bucket coordinate sort + BAI). bam-insort replaces `samtools sort | samtools index`:
     # it partitions records into genomic buckets, sorts+compresses them in parallel, and
     # concatenates in genomic order — no serial merge. Output validated identical to
@@ -202,28 +206,27 @@ process ALIGN_DEDUP_QC {
     on_fail() {
         rc=\$?
         if [ "\$rc" -ne 0 ]; then
-            pkill -TERM -x minibwa-rs 2>/dev/null || true
+            pkill -TERM -x bwa-mem3 2>/dev/null || true
             pkill -TERM -x dupblaster 2>/dev/null || true
             find . -mindepth 1 -maxdepth 1 ! -name '.*' -exec rm -rf {} + 2>/dev/null || true
         fi
     }
     trap on_fail EXIT
-    minibwa-rs map -a -x sr -A1 -B4 -O6 -E1 -Y -t ${threads} \\
-        -R "@RG\\tID:${sample_name}\\tSM:${sample_name}\\tPL:${platform}" \\
-        ${prefix} ${reads[0]} ${reads[1]} \\
+    ${alt_link}
+    ${align_cmd} \\
       | { dupblaster --single-end-strategy picard-exact --tmp-dir \$PWD \\
             --stats ${sample_name}.dupblaster.tsv --sample ${sample_name} -o - \\
-          || { rc=\$?; pkill -TERM -x minibwa-rs || true; exit \$rc; }; } \\
+          || { rc=\$?; pkill -TERM -x bwa-mem3 || true; exit \$rc; }; } \\
       | { bam-insort -t ${threads} --max-mem-gb ${insort_mem_gb} --buckets ${insort_buckets} --tmp \$PWD -o ${sample_name}.bam \\
-          || { rc=\$?; pkill -TERM -x dupblaster || true; pkill -TERM -x minibwa-rs || true; exit \$rc; }; }
+          || { rc=\$?; pkill -TERM -x dupblaster || true; pkill -TERM -x bwa-mem3 || true; exit \$rc; }; }
 
     # Metrics on the LOCAL sorted BAM (no S3 round-trip), region-sharded across all cpus.
     # preseq/Lorenz skipped: low-pass single-cell metrics, meaningless on high-pass WGS.
-    bskryb-qc \\
+    ${qc_env}bskryb-qc \\
         --bam ${sample_name}.bam --intervals ${base_intervals} \\
         --coverage-intervals ${cov_intervals} --sample ${sample_name} \\
         --threads ${task.cpus} --no-preseq --no-lorenz \\
-        ${territory} ${ref_arg} ${gcwin_arg} ${overlap_arg} \\
+        ${territory} ${ref_arg} ${gcwin_arg} ${overlap_arg}${parity_arg} \\
         --out ${sample_name}.rustqc.json
 
     if [ "${publish_bam}" = "true" ]; then
@@ -280,12 +283,10 @@ process SAMTOOLS_SUBSAMPLE_CRAM {
 
 // ============================================================================
 // PROCESS: CRAM_QC — Ultima: QC metrics on a pre-aligned, vendor-deduplicated CRAM
-//   Metrics only, no realignment and no re-dedup (same as basej-wgs's
-//   SENTIEON/PICARD_METRICS_CRAM): the 0x400 flags from the Ultima demux are
-//   trusted. bskryb-qc reads BAM, so the CRAM is decoded to a LOCAL BAM first
-//   (already coordinate-sorted; no sort needed), then deleted. samtools flagstat
-//   supplies the duplication rate and the primary read count.
-//   Single-end reads land in bskryb-qc's UNPAIRED category (>= 0.1.4).
+//   No realignment or re-dedup: the vendor 0x400 duplicate flags are trusted.
+//   bskryb-qc reads BAM, so the CRAM is decoded to a local BAM first (already
+//   coordinate-sorted), then deleted. samtools flagstat supplies the duplication rate
+//   and primary read count. Single-end reads are reported as UNPAIRED.
 // ============================================================================
 process CRAM_QC {
     tag "${sample_name}"
@@ -309,11 +310,14 @@ process CRAM_QC {
     // WGS-style coverage block only in wgs mode; exome target coverage comes from
     // Picard CollectHsMetrics (bskryb-qc omits the coverage block without a territory).
     def territory = (params.mode != 'exome' && params.genome_territory) ? "--genome-territory ${params.genome_territory}" : ""
-    // Exome targets are ~150 bp, so admit reads that OVERLAP a target (Sentieon/Picard
-    // --interval semantics); start-in-target dropped ~40% of on-target reads.
+    // Exome targets are ~150 bp, so admit reads that OVERLAP a target (Picard
+    // --interval semantics) rather than only reads starting in one.
     def overlap_arg = params.mode == 'exome' ? "--interval-overlap" : ""
     def ref_arg = reference.name != 'NO_FILE' ? "--reference ${reference}" : ""
     def gcwin_arg = gc_windows.name != 'NO_FILE.gcwin' ? "--gc-windows ${gc_windows}" : ""
+    // Leading space is part of the value so the rendered script (and the -resume hash)
+    // is unchanged when parity is off.
+    def parity_arg = sentieonParityArg() ? " ${sentieonParityArg()}" : ""
     """
     set -euo pipefail
     export TMPDIR=\$PWD
@@ -333,7 +337,7 @@ process CRAM_QC {
         --bam ${sample_name}.bam --intervals ${base_intervals} \\
         --coverage-intervals ${cov_intervals} --sample ${sample_name} \\
         --threads ${task.cpus} --no-preseq --no-lorenz \\
-        ${territory} ${ref_arg} ${gcwin_arg} ${overlap_arg} \\
+        ${territory} ${ref_arg} ${gcwin_arg} ${overlap_arg}${parity_arg} \\
         --out ${sample_name}.rustqc.json
 
     rm -f ${sample_name}.bam ${sample_name}.bam.bai
@@ -342,11 +346,10 @@ process CRAM_QC {
 
 // ============================================================================
 // PROCESS: PICARD_COLLECTHSMETRICS — exome mode only: hybrid-selection metrics
-//   Same command as basej-wgs (bait == target == the panel interval_list). Reads the
-//   ALIGN_DEDUP_QC BAM (FASTQ path) or the pre-aligned CRAM (Ultima path); Picard
-//   decodes CRAM with REFERENCE_SEQUENCE. bskryb-qc has no HsMetrics module, so this
-//   is the source of every target-capture column and of the spec_wes gates.
-//   The reference is staged as fasta + fai + dict (Picard needs the .dict alongside).
+//   bait == target == the panel interval_list. Reads the ALIGN_DEDUP_QC BAM (FASTQ
+//   path) or the pre-aligned CRAM (Ultima path). bskryb-qc has no HsMetrics module, so
+//   this is the source of every target-capture column and of the spec_wes gates.
+//   Picard needs the .dict staged alongside the fasta.
 // ============================================================================
 process PICARD_COLLECTHSMETRICS {
     tag "${sample_name}"
@@ -391,12 +394,7 @@ process GCBIAS_INDEX {
 }
 
 // ============================================================================
-// PROCESS: RUSTQC_METRICS — folded into ALIGN_DEDUP_QC (runs on the local sorted BAM
-//   in the same task; see above). Kept as a comment to document the change.
-// ============================================================================
-
-// ============================================================================
-// PROCESS: WGSQC_METRICS_TO_PARQUET — merge rustqc + dupblaster + read counts
+// PROCESS: WGSQC_METRICS_TO_PARQUET — merge bskryb-qc JSON + dedup stats + read counts
 //          into the canonical wgsqc_summary Parquet and aggregation rows.
 // ============================================================================
 process WGSQC_METRICS_TO_PARQUET {
@@ -413,14 +411,14 @@ process WGSQC_METRICS_TO_PARQUET {
     val(user)
 
     output:
-    // wgsqc_* in wgs mode, wesqc_* in exome mode (same table schema, as in basej-wgs)
+    // wgsqc_* in wgs mode, wesqc_* in exome mode (same table schema)
     path("*qc_summary/workspace=*/workflow_id=*/biosample=*/output.parquet"), emit: parquet
     path("${sample_name}_*qc_metrics.tsv"), emit: metrics_row
     path("${sample_name}_status.csv"), emit: status_row
 
     script:
-    // FASTQ path stages dupblaster stats; the Ultima CRAM path stages a samtools
-    // flagstat of the vendor-deduplicated CRAM instead (no re-dedup, as in basej-wgs).
+    // FASTQ path stages dupblaster stats; the Ultima CRAM path stages samtools flagstat
+    // of the vendor-deduplicated CRAM.
     def dedup_arg = dupblaster_stats.name.endsWith('.flagstat.txt')
         ? "--flagstat ${dupblaster_stats}"
         : "--dupblaster-stats ${dupblaster_stats}"
@@ -506,14 +504,10 @@ PYEOF
 // ============================================================================
 // PROCESS: WGS_QC_PLOTS — composition plot + consensus-score tables (shared R)
 // ----------------------------------------------------------------------------
-// Same R scripts and outputs as basej-wgs's WGS_QC_PLOTS (custom_r_qcplots image):
 //   wgs mode  : wgs_qc_plot.R -> qc_wgs.pdf, WGS-QC_composition_mqc.jpg, WGS-QC_*
 //   exome mode: wes_qc_plot.R -> qc_wes.pdf, WES-QC_composition_mqc.jpg, WES-QC_*
-// The aggregated *qc_all_metrics.tsv already uses the column names these scripts
-// read (biosample, total_reads, pct_duplication, pct_chimeras, pct_*x / HS columns),
-// so it is passed straight through. The Python verdict (qc_scoring.py) remains the
-// authoritative qc_status in Parquet / per_biosample_status; the R CompositeScore is
-// checked against it in qc_score_concordance.tsv.
+// The Python verdict (qc_scoring.py) is the authoritative qc_status; the R
+// CompositeScore is checked against it in qc_score_concordance.tsv.
 // ============================================================================
 process WGS_QC_PLOTS {
     tag "wgs_qc_plots"
@@ -572,6 +566,9 @@ process MULTIQC {
     val(fused_container)
     val(seqkit_container)
     path(qc_plot_files)
+    // Per-sample rustqc.json + dupblaster.tsv, reformatted into Picard-format files for the
+    // report's Picard sections. May be empty; the sections are then omitted.
+    path(picard_inputs, stageAs: 'picard_inputs/*')
     path(logo)
     val(mode)
 
@@ -582,7 +579,8 @@ process MULTIQC {
 
     script:
     def exome = mode == 'exome'
-    def label = exome ? 'WES' : 'WGS'
+    // bskryb-qc version shipped in each bwamem3-rustqc fused image (fused_container_version).
+    def bskryb_qc_version = ['0.1.0': '0.1.5', '0.1.1': '0.1.6', '0.1.2': '0.1.7'][params.fused_container_version] ?: 'unknown'
     def picard_versions = exome
         ? '  picard-hsmetrics: "3.0.0"\\n  picard-container: "quay.io/biocontainers/picard:3.0.0--hdfd78af_0"\\n'
         : ''
@@ -598,10 +596,10 @@ process MULTIQC {
 basej-wgsqc:
   pipeline: "${pipeline_version}"
   nextflow: "${nextflow_version}"
-  minibwa-rs: "0.6-r416"
+  bwa-mem3: "0.16.0"
   dupblaster: "0.1.1"
   bam-insort: "0.1.0"
-  bskryb-qc: "0.1.5"
+  bskryb-qc: "${bskryb_qc_version}"
   samtools: "1.16.1"
   seqkit: "2.13.0"
   multiqc: "\$MULTIQC_VERSION"
@@ -630,12 +628,14 @@ for row in metrics:
         raise SystemExit(f"ERROR: QC status mismatch for {row['biosample']}")
 
 exome = "${mode}" == "exome"
-label = "${label}"
+# Column keys and order are basej-wgs's (Sentieon) QC Summary table; titles, tooltips and
+# number formats come from custom_data.wgsqc_summary.headers in multiqc_config.yaml below.
+# Values are written unrounded; the header `format` controls only how they are displayed.
 # Exome columns match basej-wgs's wesqc MultiQC table (target capture instead of WGS coverage).
 columns = [
     ("sample_name", "biosample"),
     ("QC_Status", "qc_status"),
-    ("QC_Score", "qc_score"),
+    ("Score", "qc_score"),
     ("Total_Reads", "total_reads"),
     ("Align_Total_Reads", "align_total_reads"),
     ("PCT_Target_10x", "pct_target_bases_10x"),
@@ -649,16 +649,16 @@ columns = [
 ] if exome else [
     ("sample_name", "biosample"),
     ("QC_Status", "qc_status"),
-    ("QC_Score", "qc_score"),
+    ("Score", "qc_score"),
     ("Total_Reads", "total_reads"),
     ("Align_Total_Reads", "align_total_reads"),
     ("PCT_Duplication", "pct_duplication"),
-    ("PCT_Chimeras", "pct_chimeras"),
-    ("Mean_Coverage", "mean_coverage"),
     ("PCT_1x", "pct_1x"),
     ("PCT_5x", "pct_5x"),
     ("PCT_10x", "pct_10x"),
     ("PCT_30x", "pct_30x"),
+    ("PCT_Chimeras", "pct_chimeras"),
+    ("Mean_Coverage", "mean_coverage"),
     ("Insert_Median", "insert_median"),
     ("AT_Dropout", "at_dropout"),
     ("GC_Dropout", "gc_dropout"),
@@ -669,11 +669,10 @@ with open("wgsqc_summary_mqc.txt", "w", newline="") as handle:
     handle.write("# plot_type: 'table'\\n")
     handle.write("# section_name: 'QC Summary'\\n")
     handle.write("# description: 'Per-sample alignment, "
-                 + ("target capture" if exome else "coverage")
-                 + ", duplication, and QC status.'\\n")
+                 + ("target coverage" if exome else "coverage")
+                 + ", and duplication QC metrics with pass/fail status.'\\n")
     handle.write("# pconfig:\\n")
     handle.write("#   id: 'wgsqc_summary_table'\\n")
-    handle.write(f"#   title: '{label} QC Summary'\\n")
     # lineterminator="\\n": csv defaults to "\\r\\n", which against the newline="" handle above
     # would emit CRLF data rows under LF comment lines and leave a stray CR on the last
     # column's value for MultiQC to parse.
@@ -700,6 +699,14 @@ skip_generalstats: true
 
 module_order:
   - custom_content
+  - picard
+
+# The Picard-format files are named <sample>.bskryb_picard.<metric>.txt; the raw
+# picard_inputs/ are not report inputs (CRAM rows include a samtools flagstat).
+extra_fn_clean_exts:
+  - ".bskryb_picard"
+fn_ignore_dirs:
+  - "picard_inputs"
 
 report_section_order:
   wgsqc_summary:
@@ -718,6 +725,103 @@ custom_data:
   WES-QC_composition:
     section_name: "QC Composition"
     description: "Per-sample exome QC metric distributions (target coverage, uniformity, bait efficiency) grouped by QC tier."
+  # QC Summary column titles, tooltips, formats and order: basej-wgs's table, with each
+  # Source naming the wgsqc tool that produces the value.
+  wgsqc_summary:
+    headers:
+      QC_Status:
+        title: "QC Status"
+        description: "Composite QC status: PASS, Borderline, or FAIL"
+        placement: 100
+      Score:
+        title: "Score"
+        description: "Composite QC score as an integer: the highest QC tier (1-5) whose conditions all hold"
+        placement: 110
+      Total_Reads:
+        title: "Total Reads"
+        description: "Original number of input reads, counted across both mates (R1 records + R2 records) before subsampling or alignment. Source: SEQKIT_SAMPLE (FASTQ) or SAMTOOLS_SUBSAMPLE_CRAM (CRAM); primary records of the CRAM (samtools flagstat) when skip_subsampling is set."
+        format: "{:,.0f}"
+        placement: 120
+      Align_Total_Reads:
+        title: "Total Reads After Dedup"
+        description: "Total reads in the deduplicated alignment, including all PF and non-PF reads, counted across both mates. Reflects post-subsampling data. Source: bskryb-qc alignment summary TOTAL_READS (Picard CollectAlignmentSummaryMetrics definition, over the base-metrics intervals)."
+        format: "{:,.0f}"
+        placement: 125
+      PCT_Duplication:
+        title: "Proportion Duplication"
+        description: "Proportion of duplicate read pairs (0-1). Source: dupblaster frac_duplicates (Picard PERCENT_DUPLICATION formula); samtools flagstat primary duplicates / primary mapped for pre-aligned CRAMs. Note: coordinate-based detection may undercount duplicates in amplification-based chemistries."
+        format: "{:.4f}"
+        placement: 130
+      PCT_1x:
+        title: "Proportion >=1x"
+        description: "Proportion of genome bases covered at >=1x depth (0-1). Source: bskryb-qc coverage PCT_1X (Picard CollectWgsMetrics definition)."
+        format: "{:.4f}"
+        placement: 140
+      PCT_5x:
+        title: "Proportion >=5x"
+        description: "Proportion of genome bases covered at >=5x depth (0-1). Source: bskryb-qc coverage PCT_5X (Picard CollectWgsMetrics definition)."
+        format: "{:.4f}"
+        placement: 150
+      PCT_10x:
+        title: "Proportion >=10x"
+        description: "Proportion of genome bases covered at >=10x depth (0-1). Source: bskryb-qc coverage PCT_10X (Picard CollectWgsMetrics definition)."
+        format: "{:.4f}"
+        placement: 160
+      PCT_30x:
+        title: "Proportion >=30x"
+        description: "Proportion of genome bases covered at >=30x depth (0-1). Source: bskryb-qc coverage PCT_30X (Picard CollectWgsMetrics definition)."
+        format: "{:.4f}"
+        placement: 170
+      PCT_Chimeras:
+        title: "Proportion Chimeras"
+        description: "Proportion of chimeric read pairs (0-1). Source: bskryb-qc alignment summary PCT_CHIMERAS (Picard CollectAlignmentSummaryMetrics definition)."
+        format: "{:.4f}"
+        placement: 180
+      Mean_Coverage:
+        title: "Mean Coverage"
+        description: "Mean genome coverage depth (x). Source: bskryb-qc coverage MEAN_COVERAGE (Picard CollectWgsMetrics definition)."
+        format: "{:.2f}"
+        placement: 190
+      Insert_Median:
+        title: "Insert Median (bp)"
+        description: "Median insert size in base pairs. Source: bskryb-qc insert size MEDIAN_INSERT_SIZE."
+        format: "{:.0f}"
+        placement: 200
+      AT_Dropout:
+        title: "AT Dropout"
+        description: "AT dropout score — measure of coverage loss in AT-rich regions. Source: bskryb-qc GC bias AT_DROPOUT (Picard CollectGcBiasMetrics definition)."
+        format: "{:.4f}"
+        placement: 210
+      GC_Dropout:
+        title: "GC Dropout"
+        description: "GC dropout score — measure of coverage loss in GC-rich regions. Source: bskryb-qc GC bias GC_DROPOUT (Picard CollectGcBiasMetrics definition)."
+        format: "{:.4f}"
+        placement: 212
+      PCT_Target_10x:
+        title: "Proportion Target >=10x"
+        description: "Proportion of target bases covered at >=10x depth (0-1). Source: Picard CollectHsMetrics PCT_TARGET_BASES_10X."
+        format: "{:.4f}"
+        placement: 140
+      Zero_Cvg_Targets_Pct:
+        title: "Proportion Zero Coverage Targets"
+        description: "Proportion of target bases with zero coverage (0-1). Source: Picard CollectHsMetrics ZERO_CVG_TARGETS_PCT."
+        format: "{:.4f}"
+        placement: 150
+      Fold_80_Base_Penalty:
+        title: "Fold 80 Base Penalty"
+        description: "Fold 80 base penalty — ratio of coverage needed to cover 80% of bases vs mean coverage. Lower = more uniform. Source: Picard CollectHsMetrics FOLD_80_BASE_PENALTY."
+        format: "{:.3f}"
+        placement: 155
+      Mean_Target_Coverage:
+        title: "Mean Target Coverage"
+        description: "Mean coverage over target intervals (x). Source: Picard CollectHsMetrics MEAN_TARGET_COVERAGE."
+        format: "{:.2f}"
+        placement: 165
+      PCT_Selected_Bases:
+        title: "Proportion Selected Bases"
+        description: "Proportion of aligned bases mapping on or near target intervals (0-1). Source: Picard CollectHsMetrics PCT_SELECTED_BASES."
+        format: "{:.4f}"
+        placement: 170
 
 table_cond_formatting_rules:
   QC_Status:
@@ -729,6 +833,11 @@ table_cond_formatting_rules:
       - s_eq: "FAIL"
 EOF
 
+    # Picard sections (alignment summary, duplication, WGS coverage) from values the pipeline
+    # already reports. Optional: a failure here only drops those sections from the report.
+    wgsqc_picard_mqc.py --metrics-tsv ${metrics_tsv} --inputs-dir picard_inputs --out-dir picard_mqc \\
+        || echo "WARNING: Picard-format files not written; Picard sections omitted from the report" >&2
+
     # tool_mqc_versions.yml is staged as an input and auto-discovered by MultiQC.
     multiqc . -n multiqc_report.html -c multiqc_config.yaml --force
     """
@@ -739,6 +848,10 @@ EOF
 // ============================================================================
 workflow {
     main:
+    // nf-schema: validate params against this pipeline's nextflow_schema.json.
+    // Loading the plugin (conf/plugins.config) does not validate on its own.
+    validateParameters()
+
     if (!(params.mode in ['wgs', 'exome'])) {
         error "ERROR: params.mode must be 'wgs' or 'exome'; got '${params.mode}'"
     }
@@ -747,9 +860,9 @@ workflow {
         error "basej-wgsqc requires a positive genome_territory for WGS coverage metrics"
     }
 
-    // Exome (WES) mode: AlignmentStat/GcBias/InsertSize AND target coverage all run over the
-    // capture panel's target intervals (same as basej-wgs's exome driver), and target-capture
-    // metrics come from Picard CollectHsMetrics. --target_intervals overrides the panel lookup.
+    // Exome mode: all metrics and target coverage run over the panel target intervals,
+    // and target-capture metrics come from Picard CollectHsMetrics.
+    // --target_intervals overrides the panel lookup.
     def target_intervals = null
     if (exome) {
         def panel = params.genomes[params.genome]?.get(params.exome_panel)
@@ -764,11 +877,18 @@ workflow {
 
     def resolved_pipeline_version = params.pipeline_version ?: workflow.manifest.version
     def resolved_nextflow_version = workflow.nextflow.version.toString()
-    def fused_container = "basejumper_minibwa-rustqc_0.1.5"
+    // Must match the ALIGN_DEDUP_QC container selector in nextflow.config.
+    if (!(params.fused_container_version in ['0.1.0', '0.1.1', '0.1.2'])) {
+        error "ERROR: fused_container_version must be '0.1.0', '0.1.1' or '0.1.2'; got '${params.fused_container_version}'"
+    }
+    if (params.sentieon_parity_metrics && !(params.fused_container_version in parityFusedVersions())) {
+        log.info "basej-wgsqc: sentieon_parity_metrics needs fused_container_version ${parityFusedVersions().join('/')}; " +
+            "the bskryb-qc in ${params.fused_container_version} predates it, so its previous metric definitions are used"
+    }
+    def fused_container = "basejumper_bwamem3-rustqc_0.1.2"
     def seqkit_container = "basejumper_seqkit-2.13.0"
 
-    // Input CSV, one row per biosample. Rows are routed by content (same rule as basej-wgs),
-    // so a run may mix both kinds:
+    // Input CSV, one row per biosample, routed by content (a run may mix both kinds):
     //   FASTQ (Illumina/Element): biosampleName (or biosample), read1, read2
     //         read1/read2 may hold "|"-delimited multi-lane paths.
     //   CRAM  (Ultima, pre-aligned + vendor-deduplicated): biosampleName, cram[, crai]
@@ -797,9 +917,28 @@ workflow {
     ch_base_intervals = Channel.value(file(exome ? target_intervals : params.intervals))
     ch_cov_intervals  = Channel.value(file(exome ? target_intervals
                                                  : (params.coverage_intervals ?: params.wgs_or_target_intervals)))
-    ch_minibwa_index = Channel.value([file("${params.minibwa_index}.mbw"), file("${params.minibwa_index}.l2b")])
+    // bwa-mem3 index: [prefix basename, <prefix>.{bwt.2bit.64,pac,ann,amb}, ALT list or
+    // NO_FILE.alt]. A bwa-mem2 index works as-is (.0123 is not read). bwamem3_alt is staged
+    // as <prefix>.alt; 'none' (or empty/null) aligns ALT-unaware.
+    // Built from the first FASTQ row, so a CRAM-only run never needs the index.
+    def bwamem3_alt = (params.bwamem3_alt && params.bwamem3_alt.toString() != 'none') ? params.bwamem3_alt : null
+    ch_bwamem3_index = ch_rows.fastq.first().map { _first_fastq_row ->
+        if (!params.bwamem3_index) {
+            error "ERROR: basej-wgsqc needs bwamem3_index (a bwa-mem2/bwa-mem3 index prefix, " +
+                  "e.g. .../Sequence_bwamem2/genome.fa) to align FASTQ input; genome '${params.genome}' has none in genomes.config."
+        }
+        log.info "basej-wgsqc: bwa-mem3 index ${params.bwamem3_index}, ALT ${bwamem3_alt ?: 'none'}, -K ${params.bwamem3_batch_bases}"
+        [
+            file(params.bwamem3_index).name,
+            ['bwt.2bit.64', 'pac', 'ann', 'amb'].collect { ext ->
+                file("${params.bwamem3_index}.${ext}", checkIfExists: true)
+            },
+            bwamem3_alt ? file(bwamem3_alt, checkIfExists: true)
+                        : file("${projectDir}/assets/NO_FILE.alt", checkIfExists: true)
+        ]
+    }
 
-    // GcBias reference + windows index (enabled by default for Sentieon parity).
+    // GcBias reference + windows index.
     ch_reference = params.run_gcbias
         ? Channel.value([file(params.reference_fasta), file("${params.reference_fasta}.fai")])
         : Channel.value([file("${projectDir}/assets/NO_FILE"), file("${projectDir}/assets/NO_FILE.fai")])
@@ -850,7 +989,7 @@ workflow {
     // Fused align/dedup/sort/QC. The BAM is kept when it is published (publish_bam, default
     // true) and always in exome mode, where CollectHsMetrics reads it.
     ALIGN_DEDUP_QC(
-        ch_align_reads, ch_minibwa_index, params.platform ?: 'ILLUMINA',
+        ch_align_reads, ch_bwamem3_index, params.platform ?: 'ILLUMINA',
         ch_base_intervals, ch_cov_intervals, ch_reference, ch_gcwin,
         params.publish_bam || exome
     )
@@ -947,6 +1086,12 @@ workflow {
         fused_container,
         seqkit_container,
         WGS_QC_PLOTS.out.plots_jpg.mix(WGS_QC_PLOTS.out.scores_summary).collect(),
+        ALIGN_DEDUP_QC.out.metrics
+            .mix(CRAM_QC.out.metrics)
+            .mix(ALIGN_DEDUP_QC.out.stats)
+            .map { _sample_name, metrics -> metrics }
+            .collect()
+            .ifEmpty([]),
         file("${projectDir}/assets/bioskryb_logo-tagline.png", checkIfExists: true),
         params.mode
     )
@@ -972,7 +1117,7 @@ workflow {
     wgsqc_summary_tsv = AGGREGATE_WGSQC_OUTPUTS.out.summary_tsv
     per_biosample_status = AGGREGATE_WGSQC_OUTPUTS.out.per_biosample_status
     qc_plots = ch_qc_plots
-    // Consensus-score tables: metrics/{wgs,wes}qc_metrics/, same as basej-wgs's wgsqc_scores
+    // Consensus-score tables: metrics/{wgs,wes}qc_metrics/
     wgsqc_scores = WGS_QC_PLOTS.out.scores.mix(WGS_QC_PLOTS.out.scores_summary)
     software_versions = MULTIQC.out.versions
     multiqc_report = MULTIQC.out.report
@@ -983,7 +1128,7 @@ workflow {
 // ============================================================================
 output {
     bam_files {
-        path "bam/${params.workspace}/dna/tool=minibwa-rs/pipeline=wgsqc"
+        path "bam/${params.workspace}/dna/tool=bwa-mem3/pipeline=wgsqc/workflow_id=${params.workflow_id}"
         index {
             path "workflow_outputs/${params.workspace}/${params.workflow_id}/index/bam.csv"
             header true
@@ -994,7 +1139,7 @@ output {
              pipeline: workflow.manifest.name,
              molecule_type: "dna",
              artifact: "bam",
-             tool: "minibwa-rs",
+             tool: "bwa-mem3",
              reference: params.genome
     }
 
@@ -1061,7 +1206,7 @@ output {
              artifact: "${params.mode == 'exome' ? 'wes' : 'wgs'}qc_scores".toString()
     }
 
-    // Composition plot, QC band table and Python/R concordance (basej-wgs qc_plots layout)
+    // Composition plot, QC band table and Python/R concordance
     qc_plots {
         path "workflow_outputs/${params.workspace}/${params.workflow_id}/qc_plots"
         tags workspace: params.workspace,
