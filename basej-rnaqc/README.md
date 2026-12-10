@@ -8,6 +8,21 @@ Users can sequence single-cell RNA libraries and use this pipeline to assess
 library quality via STAR alignment, HTSeq gene quantification, Qualimap genomic
 proportion analysis, and composite QC scoring.
 
+## Release notes
+
+### Changes since public release v2.0.0
+
+- **`--n_reads` default is now 200,000 (was 2,000,000).** It counts total
+  reads, R1 + R2 for paired-end, and matches BJ-Expression. Depth-sensitive
+  metrics, such as protein-coding genes detected and nascent RNA, are lower at
+  the new default. Compare runs only at the same `--n_reads`. To keep the old
+  depth, pass `--n_reads 2000000`.
+- **`--n_reads 0` now analyzes all reads.** Before, 0 gave an empty subsample.
+- **Final read count counts both mates.** Before, paired-end runs reported R1
+  reads only.
+- **Nextflow 26.04.0 or newer is required** (for the nf-schema 2.8.0 plugin,
+  which now validates parameters at launch).
+
 # Pipeline Overview
 
 Steps and tools used:
@@ -155,8 +170,9 @@ plotting / consensus-score grouping.
         --outputDir         DIR     Path to run output directory
                                     DEFAULT: results
 
-        --n_reads           VAL     Number of reads to subsample for QC
-                                    DEFAULT: 2000000
+        --n_reads           VAL     Total reads (R1 + R2) to subsample for QC;
+                                    0 analyzes all reads
+                                    DEFAULT: 200000
 
         --help              BOOL    Display help message
 ```
