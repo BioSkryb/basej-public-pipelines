@@ -1,4 +1,5 @@
 nextflow.enable.dsl=2
+include { validateParameters } from 'plugin/nf-schema'
 
 // ============================================================================
 // BASEJ-LINEAGE  —  matrix-consumer lineage + mutational-signatures pipeline
@@ -138,6 +139,10 @@ PYEOF
 workflow {
     main:
 
+    // nf-schema: validate params against this pipeline's nextflow_schema.json.
+    // Loading the plugin (conf/plugins.config) does not validate on its own.
+    validateParameters()
+
     // ── Parse / validate sequoia_phylogeny_mode ──────────────────────────────
     // Comma-separated subset of snv, indel, both, or "all".
     def raw_mode = params.sequoia_phylogeny_mode?.toString()?.trim()
@@ -213,8 +218,8 @@ workflow {
     }
 
     // ── Required pre-built NR/NV matrices ─────────────────────────────────────
-    def resolved_nr = resolveParam('nr_matrix', params.nr_matrix)
-    def resolved_nv = resolveParam('nv_matrix', params.nv_matrix)
+    def resolved_nr = resolveParam.call('nr_matrix', params.nr_matrix)
+    def resolved_nv = resolveParam.call('nv_matrix', params.nv_matrix)
     if ( !resolved_nr || !resolved_nv ) {
         error "basej-lineage: both --nr_matrix and --nv_matrix are required (pre-built NR/NV matrices). Provide them directly or via --lineage_csv."
     }
@@ -222,7 +227,7 @@ workflow {
     def nv_file = file(resolved_nv, checkIfExists: true)
 
     // ── Optional genotype_bin matrix (Option D) — /dev/null sentinel when absent ──
-    def resolved_genotype_bin = resolveParam('genotype_bin', params.genotype_bin)
+    def resolved_genotype_bin = resolveParam.call('genotype_bin', params.genotype_bin)
     def genotype_bin_set  = resolved_genotype_bin != null
     def genotype_bin_file = genotype_bin_set
         ? file(resolved_genotype_bin, checkIfExists: true)
@@ -234,7 +239,7 @@ workflow {
     }
 
     // ── Optional mandatory_variants_qc_status — /dev/null sentinel when absent ──
-    def resolved_mandatory_qc = resolveParam('mandatory_variants_qc_status', params.mandatory_variants_qc_status)
+    def resolved_mandatory_qc = resolveParam.call('mandatory_variants_qc_status', params.mandatory_variants_qc_status)
     def mandatory_qc_set  = resolved_mandatory_qc != null
     def mandatory_qc_file = mandatory_qc_set
         ? file(resolved_mandatory_qc, checkIfExists: true)
@@ -244,7 +249,20 @@ workflow {
     }
 
     // ── VCF input (one of input_csv / vcf_dir) — for per-sample genotype tables ──
-    def resolved_input_csv = resolveParam('input_csv', params.input_csv)
+    def resolved_input_csv = resolveParam.call('input_csv', params.input_csv)
+    // input_csv may be set to a sample sheet that has no vcf column (e.g. the
+    // FASTQ/BAM sheet of the dataset the run was launched from). When lineage_csv
+    // also supplies input_csv, use the manifest's VCF sheet instead. A CSV that
+    // has a vcf column still wins over the manifest.
+    if ( resolved_input_csv != null && manifest_params.containsKey('input_csv') && resolved_input_csv != manifest_params['input_csv'] ) {
+        def given_lines  = file(resolved_input_csv, checkIfExists: true).text.trim().split('\n')
+        def given_header = given_lines.size() > 0 ? given_lines[0] : ''
+        def given_cols   = given_header.split(',').collect { col -> col.replace('\uFEFF', '').replace('"', '').trim() }
+        if ( !given_cols.contains('vcf') ) {
+            log.warn "basej-lineage: input_csv ${resolved_input_csv} has no vcf column; using input_csv from lineage_csv: ${manifest_params['input_csv']}"
+            resolved_input_csv = manifest_params['input_csv']
+        }
+    }
     def use_input_csv = resolved_input_csv != null
     def vcf_dir_set   = params.vcf_dir   != null && !params.vcf_dir.toString().trim().isEmpty()
     if ( use_input_csv && vcf_dir_set ) {
@@ -324,7 +342,7 @@ workflow {
     // ── Subworkflow 2: mutational signatures from a binary matrix (optional) ──
     // Runs only when --binary_matrix is provided (or resolved from manifest);
     // otherwise the mutsig publish / MultiQC channels stay empty.
-    def resolved_binary_matrix = resolveParam('binary_matrix', params.binary_matrix)
+    def resolved_binary_matrix = resolveParam.call('binary_matrix', params.binary_matrix)
     def binary_set = resolved_binary_matrix != null
 
     ch_pub_sig_activities  = channel.empty()

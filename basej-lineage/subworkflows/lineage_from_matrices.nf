@@ -211,26 +211,45 @@ workflow LINEAGE_FROM_MATRICES {
         return tsv ? d.resolve(tsv) : file('/dev/null')
     }
 
-    ch_snv_placement_input = ch_snv_phy_grouped
+    // (tree, phylogeny placed variants) per type. Fanned to placement and to
+    // POSTPROCESS, which draws the heatmaps from the phylogeny placed variants
+    // when placement has no variants left to place.
+    ch_snv_phy_grouped
         .map { group, outputs ->
             def subdir = "output_snv_${effective_placement_scheme}"
-            tuple(group, findPileupTree(outputs, subdir, 'snv'), findPhyloPlacedVariantsAll(outputs, subdir))
+            tuple(group, findPileupTree.call(outputs, subdir, 'snv'), findPhyloPlacedVariantsAll.call(outputs, subdir))
         }
-        .combine(ch_unfiltered.snv, by: 0)
+        .multiMap { group, tree, placed ->
+            placement:   tuple(group, tree, placed)
+            postprocess: tuple(group, tree, placed)
+        }
+        .set { ch_snv_phylo_placed }
 
-    ch_indel_placement_input = ch_indel_phy_grouped
+    ch_indel_phy_grouped
         .map { group, outputs ->
             def subdir = "output_indel_${effective_placement_scheme}"
-            tuple(group, findPileupTree(outputs, subdir, 'indel'), findPhyloPlacedVariantsAll(outputs, subdir))
+            tuple(group, findPileupTree.call(outputs, subdir, 'indel'), findPhyloPlacedVariantsAll.call(outputs, subdir))
         }
-        .combine(ch_unfiltered.indel, by: 0)
+        .multiMap { group, tree, placed ->
+            placement:   tuple(group, tree, placed)
+            postprocess: tuple(group, tree, placed)
+        }
+        .set { ch_indel_phylo_placed }
 
-    ch_both_placement_input = ch_both_phy_grouped
+    ch_both_phy_grouped
         .map { group, outputs ->
             def subdir = "output_both_${effective_placement_scheme}"
-            tuple(group, findPileupTree(outputs, subdir, 'both'), findPhyloPlacedVariantsAll(outputs, subdir))
+            tuple(group, findPileupTree.call(outputs, subdir, 'both'), findPhyloPlacedVariantsAll.call(outputs, subdir))
         }
-        .combine(ch_unfiltered.both, by: 0)
+        .multiMap { group, tree, placed ->
+            placement:   tuple(group, tree, placed)
+            postprocess: tuple(group, tree, placed)
+        }
+        .set { ch_both_phylo_placed }
+
+    ch_snv_placement_input   = ch_snv_phylo_placed.placement.combine(ch_unfiltered.snv, by: 0)
+    ch_indel_placement_input = ch_indel_phylo_placed.placement.combine(ch_unfiltered.indel, by: 0)
+    ch_both_placement_input  = ch_both_phylo_placed.placement.combine(ch_unfiltered.both, by: 0)
 
     SEQUOIA_VARIANT_PLACEMENT_SNV (
         ch_snv_placement_input,
@@ -308,15 +327,18 @@ workflow LINEAGE_FROM_MATRICES {
     ch_postprocess_snv_in = ch_place_snv.to_postprocess
         .combine(ch_unfiltered.postprocess_snv, by: 0)
         .combine(ch_gt.snv, by: 0)
-        .map { group, dirs, nr, nv, gt -> tuple(group, dirs, nr, nv, gt, mandatory_qc_file, genotype_bin_file) }
+        .combine(ch_snv_phylo_placed.postprocess, by: 0)
+        .map { group, dirs, nr, nv, gt, phylo_tree, phylo_placed -> tuple(group, dirs, nr, nv, gt, mandatory_qc_file, genotype_bin_file, phylo_tree, phylo_placed) }
     ch_postprocess_indel_in = ch_place_indel.to_postprocess
         .combine(ch_unfiltered.postprocess_indel, by: 0)
         .combine(ch_gt.indel, by: 0)
-        .map { group, dirs, nr, nv, gt -> tuple(group, dirs, nr, nv, gt, mandatory_qc_file, genotype_bin_file) }
+        .combine(ch_indel_phylo_placed.postprocess, by: 0)
+        .map { group, dirs, nr, nv, gt, phylo_tree, phylo_placed -> tuple(group, dirs, nr, nv, gt, mandatory_qc_file, genotype_bin_file, phylo_tree, phylo_placed) }
     ch_postprocess_both_in = ch_place_both.to_postprocess
         .combine(ch_unfiltered.postprocess_both, by: 0)
         .combine(ch_gt.both, by: 0)
-        .map { group, dirs, nr, nv, gt -> tuple(group, dirs, nr, nv, gt, mandatory_qc_file, genotype_bin_file) }
+        .combine(ch_both_phylo_placed.postprocess, by: 0)
+        .map { group, dirs, nr, nv, gt, phylo_tree, phylo_placed -> tuple(group, dirs, nr, nv, gt, mandatory_qc_file, genotype_bin_file, phylo_tree, phylo_placed) }
 
     POSTPROCESS_SEQUOIA_DRAWVAFHEAT_TREE_SNV   ( ch_postprocess_snv_in )
     POSTPROCESS_SEQUOIA_DRAWVAFHEAT_TREE_INDEL ( ch_postprocess_indel_in )
