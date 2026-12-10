@@ -1,5 +1,5 @@
 {
-    "$schema": "http://json-schema.org/draft-07/schema",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://github.com/BioSkryb/nf-bioskryb-utils/pipelines/basej-google-deepvariant/nextflow_schema.json",
     "title": "basej-google-deepvariant pipeline parameters",
     "description": "SNV/indel calling from BAM/CRAM to VCF using Google DeepVariant with a BioSkryb custom-trained model that corrects PTA artifacts. Three-stage flow (make_examples / call_variants / postprocess_variants); runs after basej-wgs.",
@@ -131,7 +131,7 @@
                     "description": "Which BioSkryb-trained DeepVariant model to run.",
                     "help_text": "Selects the model checkpoint and its population VCFs together, from conf/genomes.config. 'bioskrybv1' is the ResolveDNA model (8-channel [100,221,8]). 'bioskrybv2' is the ResolveOME 'rome' model (9-channel [100,221,10], adds the identity channel). 'resolvemethylv1' is the ResolveMethyl model (9-channel [100,221,9], same channel set as bioskrybv2 but a separate checkpoint). The model name is included in the output path (tool=deepvariant-<version>-<model_type>), so several models can be run over the same biosamples concurrently without overwriting each other. Set this rather than overriding deepvariant_model directly: make_examples derives its channel set from the checkpoint you pass, so pointing deepvariant_model at an arbitrary checkpoint bypasses the model/population-VCF pairing recorded in genomes.config. All three models are GRCh38 only.",
                     "enum": ["bioskrybv1", "bioskrybv2", "resolvemethylv1"],
-                    "default": "bioskrybv1",
+                    "default": "bioskrybv2",
                     "fa_icon": "fas fa-brain"
                 },
                 "deepvariant_model": {
