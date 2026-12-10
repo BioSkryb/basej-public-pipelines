@@ -1,5 +1,5 @@
 {
-    "$schema": "http://json-schema.org/draft-07/schema",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://github.com/BioSkryb/nf-bioskryb-utils/pipelines/basej-somatic/nextflow_schema.json",
     "title": "basej-somatic pipeline parameters",
     "description": "Single-cell somatic SNP/indel variant filtering pipeline (BAM → VCF → filter).",
@@ -10,7 +10,13 @@
             "type": "object",
             "fa_icon": "fas fa-terminal",
             "description": "Define where the pipeline should find input data and save output data.",
-            "required": ["input_csv", "outputDir", "workspace", "project"],
+            "required": [
+                "input_csv",
+                "outputDir",
+                "workspace",
+                "project",
+                "dataset_id"
+            ],
             "properties": {
                 "input_csv": {
                     "type": "string",
@@ -32,6 +38,13 @@
                     "description": "Project identifier for S3 tagging and organization.",
                     "help_text": "Applied as an S3 object tag to associate outputs with a specific project.",
                     "fa_icon": "fas fa-project-diagram"
+                },
+                "dataset_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Lakehouse dataset identifier. Written as the required dataset_id column on the somatic_variants_summary parquet.",
+                    "help_text": "Required data-contract identifier. Ingestion rejects the table (IDENTIFIER_MISSING) if dataset_id is missing or empty on any row.",
+                    "fa_icon": "fas fa-database"
                 },
                 "resume_workflow_id": {
                     "type": "string",
@@ -69,20 +82,27 @@
             "type": "object",
             "fa_icon": "fas fa-dna",
             "description": "Define the reference genome and associated files for variant calling.",
-            "required": ["genome"],
+            "required": [
+                "genome"
+            ],
             "properties": {
                 "genome": {
                     "type": "string",
                     "description": "Name of the reference genome to use for variant calling.",
                     "help_text": "Name of the reference genome. This will automatically configure the reference FASTA and associated files. Supported genomes: GRCh38, GRCh37, GRCm39, ARSUCD2.",
                     "fa_icon": "fas fa-dna",
-                    "enum": ["GRCh38", "GRCh37", "GRCm39", "ARSUCD2"],
+                    "enum": [
+                        "GRCh38",
+                        "GRCh37",
+                        "GRCm39",
+                        "ARSUCD2"
+                    ],
                     "default": "GRCh38"
                 },
                 "reference": {
                     "type": "string",
-                    "format": "file-path",
-                    "description": "Path to reference genome FASTA file. Overrides genome-based configuration.",
+                    "format": "directory-path",
+                    "description": "Path to reference genome directory. Overrides genome-based configuration.",
                     "fa_icon": "fas fa-file-alt",
                     "hidden": true
                 },
@@ -113,7 +133,11 @@
                     "description": "Sequencing platform used to generate the BAM data.",
                     "help_text": "The sequencing platform identifier. Used for platform-specific variant calling settings.",
                     "fa_icon": "fas fa-microchip",
-                    "enum": ["Illumina", "Ultima", "Element"],
+                    "enum": [
+                        "Illumina",
+                        "Ultima",
+                        "Element"
+                    ],
                     "default": "Illumina"
                 },
                 "architecture": {
@@ -121,15 +145,24 @@
                     "description": "Compute architecture for AWS Batch.",
                     "help_text": "The CPU architecture for AWS Batch compute. Use 'arm' for ARM-based instances (Graviton, recommended) or 'x86' for Intel/AMD.",
                     "fa_icon": "fas fa-server",
-                    "enum": ["arm", "x86"],
+                    "enum": [
+                        "arm",
+                        "x86"
+                    ],
                     "default": "arm"
                 }
             }
         }
     },
     "allOf": [
-        { "$ref": "#/definitions/input_output_options" },
-        { "$ref": "#/definitions/reference_genome_options" },
-        { "$ref": "#/definitions/sequencing_options" }
+        {
+            "$ref": "#/definitions/input_output_options"
+        },
+        {
+            "$ref": "#/definitions/reference_genome_options"
+        },
+        {
+            "$ref": "#/definitions/sequencing_options"
+        }
     ]
 }

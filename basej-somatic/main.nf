@@ -1,4 +1,5 @@
 nextflow.enable.dsl=2
+include { validateParameters } from 'plugin/nf-schema'
 
 // ============================================================================
 // BASEJ-SOMATIC: Single-Cell Somatic Variant Calling Pipeline
@@ -151,6 +152,7 @@ process VCF_TO_PARQUET_SOMATIC_VARIANTS {
     val(workspace)
     val(workflow_id)
     val(pipeline_version)
+    val(dataset_id)
 
     output:
     path("somatic_variants_summary/workspace=*/workflow_id=*/biosample=*/output.parquet"), emit: parquet
@@ -168,6 +170,7 @@ workspace        = "${workspace}"
 workflow_id      = "${workflow_id}"
 biosample        = "${sample_name}"
 pipeline_version = "${pipeline_version}"
+dataset_id       = "${dataset_id}"
 
 # Locate the staged vcf.gz (exclude .tbi)
 vcf_files = [f for f in glob.glob("*_somatic_annotated.vcf.gz") if not f.endswith(".tbi")]
@@ -225,8 +228,13 @@ with opener(vcf_path, "rt") as fh:
 df = pd.DataFrame(data)
 
 # Prepend metadata columns
+# Required lakehouse identifier columns (data contract): biosample, dataset_id,
+# pipeline, workspace, workflow_id must be present and non-null on every row.
+# Do NOT emit organization_id — the platform stamps it from the workflow record.
 for i, (col, val) in enumerate([
+    ("pipeline",         "basej-somatic"),
     ("pipeline_version", pipeline_version),
+    ("dataset_id",       dataset_id),
     ("workspace",        workspace),
     ("workflow_id",      workflow_id),
     ("biosample",        biosample),
@@ -234,7 +242,7 @@ for i, (col, val) in enumerate([
     df.insert(i, col, val)
 
 # ── Schema enforcement ──────────────────────────────────────────────────────
-_str_cols    = ["pipeline_version", "workspace", "workflow_id", "biosample",
+_str_cols    = ["pipeline", "pipeline_version", "dataset_id", "workspace", "workflow_id", "biosample",
                 "CHROM", "ID", "REF", "ALT", "FILTER",
                 "GT", "AD", "ML", "PL", "SB", "PGT", "PID"]
 _float_cols  = ["QUAL"]
@@ -590,6 +598,10 @@ PYEOF
 // ============================================================================
 workflow {
     main:
+
+    // nf-schema: validate params against this pipeline's nextflow_schema.json.
+    // Loading the plugin (conf/plugins.config) does not validate on its own.
+    validateParameters()
 
     if (!params.input_csv) {
         exit 1, "ERROR: --input_csv parameter is required"
@@ -1443,7 +1455,8 @@ workflow {
         ch_annotated_vcf_per_sample,
         params.workspace,
         params.workflow_id,
-        workflow.manifest.version
+        workflow.manifest.version,
+        params.dataset_id
     )
 
     // Per-sample somatic variant counts from annotated VCFs → MultiQC generalstats TSVs
