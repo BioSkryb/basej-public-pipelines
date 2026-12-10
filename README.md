@@ -16,7 +16,8 @@ own run instructions.
 | basej-lineage | [`basej-lineage/`](basej-lineage/) | Single-cell lineage/phylogeny reconstruction and COSMIC mutational-signature analysis from variant matrices |
 
 Version 2 of basej-dnaqc and basej-wgs replaces the BWA-MEM2 / Picard / Sentieon
-implementation with minibwa-rs, dupblaster and bskryb-qc, and is x86_64 / GRCh38 only.
+implementation with bwa-mem3, dupblaster and bskryb-qc, and runs on x86_64 only.
+Supported genomes: GRCh38 and GRCm39 (from 2.1.0).
 Each pipeline README has a "Migrating from 1.x" section.
 
 ## Repository layout

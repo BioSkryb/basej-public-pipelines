@@ -6,12 +6,11 @@ on:
 
 env:
   JAVA_VER: "17"
-  # Pin Nextflow to the version the public pipelines were transformed and validated
-  # against. The publish transform injects helper closures (e.g. resolveParam,
-  # findPileupTree) whose scoping is accepted by 25.10.2 but rejected by the stricter
-  # 26.x parser ("... is not defined"), so the transformed code only compiles on 25.x.
-  # Revisit once the transform is updated for 26.x. Nextflow self-selects via NXF_VER.
-  NXF_VER: "25.10.2"
+  # Pin Nextflow to the version the public pipelines are validated against. Each
+  # pipeline's manifest requires nextflowVersion '!>=26.04.0' (the floor for the
+  # nf-schema 2.8.0 plugin), so this must stay at or above 26.04.0.
+  # Nextflow self-selects via NXF_VER.
+  NXF_VER: "26.04.4"
 
 permissions:
   contents: write
@@ -46,6 +45,12 @@ jobs:
           #    has the same chr22 limitation for its PCA/heatmap and gene detection.
           ci_dirs="basej-dnaqc basej-wgs basej-somatic basej-lineage basej-google-deepvariant"
           manual_dirs="basej-rnaqc basej-rnaproteinqc"
+
+          # A change to this workflow can affect every pipeline's test, so treat it
+          # as a change to all of them.
+          if git diff --name-only HEAD~1 HEAD | grep -qx '.github/workflows/nftest-release.yml'; then
+            changed="$ci_dirs $manual_dirs"
+          fi
 
           declare -a entries
           for dir in $ci_dirs; do
