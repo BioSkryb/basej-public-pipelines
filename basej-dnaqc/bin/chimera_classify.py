@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Apply a chimera-class ruleset (chimera_classes.yaml) to a bskryb-qc rustqc JSON's
+"""Apply a chimera-class ruleset (chimera_classes.yaml) to a bskryb-qc JSON's
 `chimera_cube`, producing mutually-exclusive per-class read counts and fractions.
 
-This is the modular classification layer: the Rust binary emits the cube (feature
-substrate); named mechanism classes live here as declarative rules, so new/experimental
-classes are a config edit, not a re-run. Reused by the pipeline parquet writers.
+Classes are declarative rules over the cube, so adding one is a config edit, not a
+re-run.
 
     from chimera_classify import classify_cube, load_ruleset
-    classes = classify_cube(rustqc_json["chimera_cube"], load_ruleset("chimera_classes.yaml"))
+    classes = classify_cube(qc_json["chimera_cube"], load_ruleset("chimera_classes.yaml"))
     # -> {"proper": {"count":..,"pct":..,"chimeric":False}, "interchromosomal": {...}, ...}
 """
 import json
@@ -16,9 +15,7 @@ import sys
 
 _DEFAULT_RULES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chimera_classes.yaml")
 
-# Embedded v1 ruleset — mirrors chimera_classes.yaml so the pipeline parquet writers can
-# classify without a pyyaml dependency in the metrics container. The YAML remains the
-# canonical, editable source (used by this tool for exploration); keep them in sync.
+# Embedded copy of chimera_classes.yaml so callers do not need pyyaml; keep in sync.
 _V1_RULESET = {
     "version": "v1",
     "classes": [

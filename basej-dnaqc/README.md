@@ -15,7 +15,7 @@ an open-source Rust toolchain. See [Migrating from 1.x](#migrating-from-1x).
 - Concatenate multi-lane FASTQs (pipe-delimited lanes in the input CSV)
 - Trim adapters and collect read QC with **fastp** (FASTQ)
 - Align, mark duplicates and coordinate-sort in one streaming step:
-  **minibwa-rs** (BWA-MEM-lineage aligner) | **dupblaster** (Picard MarkDuplicates
+  **bwa-mem3** (bwa-mem2-derived; reproduces BWA-MEM alignments) | **dupblaster** (Picard MarkDuplicates
   algorithm) | **samtools sort**
 - Ultima CRAMs are not realigned: they are decoded and duplicate-marked again with
   dupblaster after subsampling
@@ -36,7 +36,7 @@ public `quay.io/biocontainers` images.
 
 ## Requirements
 
-- Java 17+ and [Nextflow](https://www.nextflow.io/) 25.10.x
+- Java 17+ and [Nextflow](https://www.nextflow.io/) 26.04.0 or newer
 - Docker (with the `buildx` plugin)
 - AWS CLI, if your inputs or references are on S3
 
@@ -53,14 +53,16 @@ cat container/_build_logs/SUMMARY.log    # every line should read OK
 ```
 
 This builds the `basejumper_*` images referenced in `nextflow.config`
-(SeqKit, samtools, minibwa-rustqc, bskryb-rustqc, preseq, Ginkgo, Ginkgo parser,
+(SeqKit, samtools, bwamem3-rustqc, bskryb-rustqc, preseq, Ginkgo, Ginkgo parser,
 Parquet/metrics and R plotting images). The Rust images compile from source and take
 a few minutes each.
 
 ## Resources
 
-The aligner loads the full GRCh38 minibwa index (about 7.2 GB) into memory, so allow
-at least 16 GB of RAM. 8 CPUs and 28 GB is comfortable:
+The aligner loads the full GRCh38 bwa-mem3 index (about 10.5 GB) into memory, and a
+2M-read cell of short (50 bp) reads peaks at about 17 GB for the alignment step. The
+alignment step requests 24 GB, so allow at least 24 GB of RAM. 8 CPUs and 28 GB is
+comfortable:
 
 ```
 --max_cpus 8 --max_memory 28.GB
@@ -75,13 +77,14 @@ point `--genomes_base` at it. The pipeline reads these from
 
 | File | Used for |
 |---|---|
-| `Sequence/minibwa/genome.mbw`, `genome.l2b` | minibwa-rs alignment index |
+| `Sequence_bwamem2/genome.fa.{bwt.2bit.64,pac,ann,amb}` | bwa-mem3 alignment index (the BWA-MEM2 index, read as-is) |
+| `Sequence/genome.fa.alt` | ALT contig list (`--bwamem3_alt none` aligns ALT-unaware) |
 | `Sequence/genome.fa`, `genome.fa.fai` | GC bias and Ultima CRAM decoding |
 | base-metrics intervals (`genomes.config`: `base_metrics_intervals`) | interval-restricted alignment metrics |
 | `gcbias_windows/gcwin_basemetrics_w100.txt` | precomputed GC-bias windows |
 | Ginkgo references for the chosen `--bin_size` / `--read_length` | CNV calling |
 
-Only **GRCh38** is supported in v2.
+Genomes: GRCh38, GRCm39. See [Running on mouse (GRCm39)](#running-on-mouse-grcm39).
 
 # Input
 
@@ -120,7 +123,7 @@ nextflow run main.nf \
 | `--input_csv` | (required) | Input CSV (see [Input](#input)) |
 | `--outputDir` | `results` | Output directory |
 | `--genomes_base` | `s3://bioskryb-shared-data` | Root of the reference bundle |
-| `--genome` | `GRCh38` | Reference genome (GRCh38 only) |
+| `--genome` | `GRCh38` | Reference genome: `GRCh38` or `GRCm39` |
 | `--n_reads` | `2000000` | Reads per biosample after subsampling |
 | `--seqkit_sample_seed` / `--samtools_seed` | `12345` | Subsampling seeds (FASTQ / CRAM) |
 | `--platform` | `ILLUMINA` | Read-group platform tag for FASTQ input |
@@ -130,6 +133,22 @@ nextflow run main.nf \
 | `--read_length` | `50` | Read length used to select the Ginkgo reference |
 | `--workspace`, `--workflow_id`, `--dataset_id` | | Labels used in output paths and tables |
 | `--max_cpus`, `--max_memory` | | Per-task resource caps |
+
+## Running on mouse (GRCm39)
+
+The GRCm39 bundle lives under `<genomes_base>/genomes/Mus_musculus/NCBI/GRCm39/`, with the
+same files as GRCh38 (no ALT list; Ginkgo references for the default `--bin_size` /
+`--read_length`).
+
+```
+nextflow run main.nf \
+  --input_csv input.csv \
+  --genome GRCm39 \
+  --genomes_base /path/to/genomes \
+  --outputDir results
+```
+
+Note: QC scoring thresholds (for example the preseq cutoff) are calibrated on human data.
 
 # Outputs
 
@@ -147,21 +166,31 @@ Under `--outputDir` (`<ws>` = `--workspace`, `<wf>` = `--workflow_id`):
 | `workflow_outputs/<ws>/<wf>/execution_info/tool_mqc_versions.yml` | Tool and container versions |
 | `tables/dnaqc_summary/...` | Per-biosample QC Parquet |
 | `tables/cnv_summary/...` | Per-biosample Ginkgo bin-level CNV Parquet |
-| `bam/<ws>/dna/tool=minibwa-rs/pipeline=dnaqc/` | Subsampled, duplicate-marked BAMs + BAI |
+| `bam/<ws>/dna/tool=bwa-mem3/pipeline=dnaqc/workflow_id=<wf>/` | Subsampled, duplicate-marked BAMs + BAI |
+
+# Changes since 2.0.0
+
+- The aligner is **bwa-mem3** 0.16.0 instead of minibwa-rs, run with the same `-M -Y`
+  flags as the 1.x Sentieon pipeline, ALT-aware on the same GRCh38 reference.
+- `--minibwa_index` is replaced by `--bwamem3_index` (the BWA-MEM2 index prefix),
+  `--bwamem3_alt` and `--bwamem3_batch_bases`. The reference bundle needs the
+  `Sequence_bwamem2` index instead of `Sequence/minibwa`.
+- BAMs are published under `bam/<ws>/dna/tool=bwa-mem3/pipeline=dnaqc/workflow_id=<wf>/`.
+- The alignment step needs more memory: allow 24 GB (see [Resources](#resources)).
 
 # Migrating from 1.x
 
-| | 1.x | 2.0 |
+| | 1.x | 2.x |
 |---|---|---|
-| Aligner | BWA-MEM2 (or Sentieon) | minibwa-rs |
+| Aligner | BWA-MEM2 (or Sentieon) | bwa-mem3 (same `-M -Y` flags) |
 | Duplicates | samtools markdup `-r` (removed) | dupblaster (flagged with 0x400, kept in the BAM) |
 | Metrics | Picard CollectMultipleMetrics / Sentieon | bskryb-qc single pass |
 | `--pipeline_tool` | `opensource` / `sentieon` | removed (single implementation) |
 | `--architecture` | `arm` / `x86` | x86 only |
-| Genomes | GRCh38, GRCm39, ARSUCD2 | GRCh38 |
+| Genomes | GRCh38, GRCm39, ARSUCD2 | GRCh38, GRCm39 |
 | `groups` CSV column | used for plot grouping | not used |
-| BAM output path | `bam/<ws>/dna/tool=bwa-mem2/pipeline=dnaqc/` | `bam/<ws>/dna/tool=minibwa-rs/pipeline=dnaqc/` |
-| Reference bundle | BWA-MEM2 index | **adds** the minibwa index and GC-bias windows (see [Reference Data](#reference-data)) |
+| BAM output path | `bam/<ws>/dna/tool=bwa-mem2/pipeline=dnaqc/` | `bam/<ws>/dna/tool=bwa-mem3/pipeline=dnaqc/workflow_id=<wf>/` |
+| Reference bundle | BWA-MEM2 index | same BWA-MEM2 index, **adds** GC-bias windows (see [Reference Data](#reference-data)) |
 
 QC verdicts matched 1.x (Sentieon) on our benchmark biosamples. Known metric
 differences:

@@ -1162,11 +1162,25 @@ impl OpticalAcc {
                     let mut r = a; while p[r] != r { r = p[r]; }
                     let mut c = a; while p[c] != c { let n = p[c]; p[c] = r; c = n; } r
                 }
-                for a in 0..k {
-                    for b in (a + 1)..k {
-                        let (la, ta, xa, ya) = (set[a].3, set[a].4, set[a].5, set[a].6);
+                // Sweep in (lane, tile, x) order instead of testing all k^2/2 pairs: for
+                // each read only the following reads on the same lane/tile with
+                // x_b - x_a <= pixel can be within the pixel box, so the inner scan stops
+                // at the first one that is not. This finds exactly the same edge set as the
+                // all-pairs test (same lane, same tile, |dx| <= pixel, |dy| <= pixel), and
+                // the connected components do not depend on union order, so the optical
+                // count is unchanged. The all-pairs loop ran single-threaded for minutes on
+                // one PCR-jackpot duplicate set (200k copies: ~2e10 comparisons).
+                let mut order: Vec<usize> = (0..k).collect();
+                order.sort_unstable_by_key(|&a| (set[a].3, set[a].4, set[a].5));
+                for ii in 0..k {
+                    let a = order[ii];
+                    let (la, ta, xa, ya) = (set[a].3, set[a].4, set[a].5, set[a].6);
+                    for &b in &order[(ii + 1)..] {
                         let (lb, tb, xb, yb) = (set[b].3, set[b].4, set[b].5, set[b].6);
-                        if la == lb && ta == tb && (xa - xb).abs() <= self.pixel && (ya - yb).abs() <= self.pixel {
+                        if lb != la || tb != ta || xb - xa > self.pixel {
+                            break;
+                        }
+                        if (ya - yb).abs() <= self.pixel {
                             let ra = find(&mut parent, a); let rb = find(&mut parent, b);
                             if ra != rb { parent[ra] = rb; }
                         }
@@ -1211,6 +1225,85 @@ fn optical_feed(record: &bam::Record, opt: &mut OpticalAcc) {
     let name = record.name();
     let name_bytes: &[u8] = name.as_ref().map(|n| n.as_ref()).unwrap_or(b"");
     opt.add(ref_id, pos, reverse, mate_ref, mate_pos, name_bytes);
+}
+
+/// QualityYield accumulation for one record (PF only), shared by both record loops.
+/// Where it is called decides the read set: before the interval gate it counts every
+/// primary read (Picard CollectQualityYieldMetrics, the default); after it, only the reads
+/// AlignmentStat counts (Sentieon QualityYield run with `--interval`, `--sentieon-parity`).
+fn qy_feed(record: &bam::Record, qy_reads: &mut u64, qy_total_bases: &mut u64,
+           qy_q20_bases: &mut u64, qy_q30_bases: &mut u64, qual_hist: &mut [u64; QUAL_HIST_LEN]) {
+    if record.flags().is_qc_fail() {
+        return;
+    }
+    *qy_reads += 1;
+    let q = record.quality_scores();
+    for &b in q.as_ref().iter() {
+        *qy_total_bases += 1;
+        if b >= 20 { *qy_q20_bases += 1; }
+        if b >= 30 { *qy_q30_bases += 1; }
+        // Clamp rather than index blindly: the SAM spec caps phred at 93, but a
+        // malformed BAM must not panic a QC run.
+        qual_hist[(b as usize).min(QUAL_HIST_LEN - 1)] += 1;
+    }
+}
+
+/// Which pair records enter the insert-size histogram. Each FR pair is counted once, via
+/// the mate with TLEN > 0.
+///   default            : properly paired (0x2) FR pairs, duplicates included.
+///   --sentieon-parity  : Picard CollectInsertSizeMetrics / Sentieon InsertSizeMetricAlgo -
+///                        any same-contig FR pair, duplicates excluded (Picard's default
+///                        INCLUDE_DUPLICATES=false), no 0x2 requirement. MEAN/SD stay robust
+///                        because insert_stats_hist trims to MEDIAN +/- 10 MAD either way.
+fn insert_admits(parity: bool, properly_paired: bool, is_dup: bool, same_contig: bool,
+                 fr_proper: bool, tlen: i64) -> bool {
+    if parity {
+        !is_dup && same_contig && fr_proper && tlen > 0
+    } else {
+        properly_paired && fr_proper && tlen > 0
+    }
+}
+
+/// `--sentieon-parity`: feed a mapped SECONDARY alignment into GC bias. Sentieon GCBias
+/// (and Picard CollectGcBiasMetrics) count non-primary mapped records in ALIGNED_READS /
+/// TOTAL_CLUSTERS, and bwa `-M` marks split hits as secondary, so a primary-only GC census
+/// under-counts exactly those reads. Same placement, interval gate and read-to-window rule
+/// as the primary path in process_record. Supplementary records are not fed (bwa `-M`
+/// emits none; Sentieon's handling of them is unverified).
+fn gc_feed_secondary(record: &bam::Record, intervals: &Intervals, ref_names: &[String],
+                     gb: &mut GcBias) {
+    let flags = record.flags();
+    if !flags.is_secondary() || flags.is_supplementary() || flags.is_unmapped() {
+        return;
+    }
+    let is_paired = flags.is_segmented();
+    let is_read1 = flags.is_first_segment();
+    let is_read2 = flags.is_last_segment();
+    if is_paired && !(is_read1 ^ is_read2) {
+        return;
+    }
+    let rid = record.reference_sequence_id().transpose().ok().flatten();
+    let contig = match rid.and_then(|id| ref_names.get(id)) {
+        Some(c) => c.as_str(),
+        None => return,
+    };
+    let pos = record.alignment_start().and_then(|r| r.ok()).map(|p| usize::from(p) as i64).unwrap_or(0);
+    let end1 = if intervals.overlap { alignment_end1(record, pos) } else { pos };
+    if !intervals.admits(contig, pos, end1) {
+        return;
+    }
+    let mut ref_span: i64 = 0;
+    {
+        use noodles_sam::alignment::record::cigar::op::Kind;
+        for op in record.cigar().iter().flatten() {
+            match op.kind() {
+                Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch
+                | Kind::Deletion | Kind::Skip => ref_span += op.len() as i64,
+                _ => {}
+            }
+        }
+    }
+    gb.add_read(contig, pos, pos + ref_span - 1, flags.is_reverse_complemented(), is_read1 || !is_paired);
 }
 
 /// Mergeable per-worker accumulator bundle for the region-sharded parallel path.
@@ -1302,7 +1395,7 @@ impl Acc {
 /// insert size. Excludes Lorenz/preseq (low-pass only). Extracted verbatim from the
 /// single-pass loop so the two paths produce identical numbers (validated on real BAMs).
 fn process_record(record: &bam::Record, intervals: &Intervals, cov_intervals: &Intervals,
-                  ref_names: &[String], acc: &mut Acc) {
+                  ref_names: &[String], acc: &mut Acc, parity: bool) {
     let Acc {
         first, second, unpaired, cov, insert_hist, insert_overflow, insert_min, insert_max, chrm_aligned_bases,
         qy_reads, qy_total_bases, qy_q20_bases, qy_q30_bases, qual_hist, gcbias, optical,
@@ -1314,22 +1407,19 @@ fn process_record(record: &bam::Record, intervals: &Intervals, cov_intervals: &I
 
     // primary reads only (skip secondary + supplementary)
     if flags.is_secondary() || flags.is_supplementary() {
+        if parity {
+            if let Some(gb) = gcbias.as_mut() {
+                gc_feed_secondary(record, intervals, ref_names, gb);
+            }
+        }
         return;
     }
 
-    // QualityYield: count over all primary reads (mapped or not), no interval filter,
+    // QualityYield: by default over all primary reads (mapped or not), no interval filter,
     // matching Picard CollectQualityYieldMetrics. PF only (skip vendor-failed).
-    if !flags.is_qc_fail() {
-        *qy_reads += 1;
-        let q = record.quality_scores();
-        for &b in q.as_ref().iter() {
-            *qy_total_bases += 1;
-            if b >= 20 { *qy_q20_bases += 1; }
-            if b >= 30 { *qy_q30_bases += 1; }
-            // Clamp rather than index blindly: the SAM spec caps phred at 93, but a
-            // malformed BAM must not panic a QC run.
-            qual_hist[(b as usize).min(QUAL_HIST_LEN - 1)] += 1;
-        }
+    // --sentieon-parity counts it after the interval gate instead (see below).
+    if !parity {
+        qy_feed(record, qy_reads, qy_total_bases, qy_q20_bases, qy_q30_bases, qual_hist);
     }
 
     // Paired reads need exactly one of READ1/READ2. Single-end reads (0x1 unset, e.g.
@@ -1368,6 +1458,11 @@ fn process_record(record: &bam::Record, intervals: &Intervals, cov_intervals: &I
     };
     if !in_interval {
         return;
+    }
+    // --sentieon-parity: Sentieon runs QualityYield with --interval, so it counts exactly
+    // the reads AlignmentStat counts (QY TOTAL_READS == AlignmentStat TOTAL_READS).
+    if parity {
+        qy_feed(record, qy_reads, qy_total_bases, qy_q20_bases, qy_q30_bases, qual_hist);
     }
     // Coverage is scoped separately (see --coverage-intervals): Sentieon's WgsMetricsAlgo
     // runs over a narrower region set than its AlignmentStat/GCBias pass, and matching that
@@ -1548,7 +1643,7 @@ fn process_record(record: &bam::Record, intervals: &Intervals, cov_intervals: &I
             cat.chim_cube.0[chim_cube_bin(same_contig, fr_proper, read_rev, mate_rev, tlen, has_sa)] += 1;
 
             let properly_paired = (u16::from(flags) & 0x2) != 0;
-            if properly_paired && fr_proper && tlen > 0 {
+            if insert_admits(parity, properly_paired, flags.is_duplicate(), same_contig, fr_proper, tlen) {
                 let insert = tlen as u64;
                 *insert_min = (*insert_min).min(insert);
                 *insert_max = (*insert_max).max(insert);
@@ -1583,6 +1678,7 @@ fn run_parallel_regions(
     gc_template: Option<&GcBias>,
     threads: usize,
     optical_pixel: i64,
+    parity: bool,
 ) -> std::io::Result<Acc> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use noodles_core::Region;
@@ -1611,18 +1707,24 @@ fn run_parallel_regions(
             let build_gc = &build_gc;
             handles.push(scope.spawn(move || -> std::io::Result<Acc> {
                 let mut acc = Acc::new(genome_territory, coverage_cap, build_gc(ref_names), optical_pixel);
+                // One indexed reader (BAM + BAI + header) per worker, reused for every
+                // unit it pulls. Re-opening it per unit re-parsed the full BAI and the
+                // 3,366-entry @SQ header once per contig (3,367 units on GRCh38), which
+                // was ~half of bskryb-qc's CPU on low/moderate-depth BAMs. Each query
+                // returns the same records either way, so the accumulated metrics are
+                // unchanged.
+                let mut reader = bam::io::indexed_reader::Builder::default()
+                    .build_from_path(bam_path)?;
+                let header = reader.read_header()?;
                 loop {
                     let slot = next.fetch_add(1, Ordering::Relaxed);
                     if slot >= order.len() { break; }
                     let unit = order[slot];
-                    let mut reader = bam::io::indexed_reader::Builder::default()
-                        .build_from_path(bam_path)?;
-                    let header = reader.read_header()?;
                     if unit == n_contigs {
                         // unmapped reads (no position) — only contribute QualityYield.
                         for result in reader.query_unmapped()? {
                             let record = result?;
-                            process_record(&record, intervals, cov_intervals, ref_names, &mut acc);
+                            process_record(&record, intervals, cov_intervals, ref_names, &mut acc, parity);
                         }
                     } else {
                         // Construct the region directly (do NOT string-parse: contig
@@ -1632,7 +1734,7 @@ fn run_parallel_regions(
                         let query = reader.query(&header, &region)?;
                         for result in query {
                             let record = result?;
-                            process_record(&record, intervals, cov_intervals, ref_names, &mut acc);
+                            process_record(&record, intervals, cov_intervals, ref_names, &mut acc, parity);
                         }
                     }
                     acc.cov.flush_all();
@@ -1682,6 +1784,15 @@ fn run() -> std::io::Result<()> {
     // unpatterned flowcells; use 2500 for patterned NovaSeq/HiSeqX). Read pairs in the
     // same duplicate set whose flow-cell (x,y) are within this many pixels are optical.
     let mut optical_pixel: i64 = 100;
+    // --sentieon-parity: three definitions switched to Sentieon's (validated on a BAM with
+    // Sentieon 202503.02 metrics computed on the same file):
+    //   * QualityYield counts only the reads AlignmentStat counts (Sentieon --interval);
+    //   * insert size = Picard CollectInsertSizeMetrics (same-contig FR, no duplicates,
+    //     no 0x2 requirement);
+    //   * GC bias also counts mapped secondary alignments.
+    // Default OFF so every existing caller (basej-dnaqc-rs, basej-methylqc-rs, older
+    // basej-wgsqc-rs images) gets byte-identical output.
+    let mut sentieon_parity = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -1700,8 +1811,9 @@ fn run() -> std::io::Result<()> {
             "--interval-overlap" => { interval_overlap = true; i += 1; }
             "--no-lowpass" => { run_preseq = false; run_lorenz = false; i += 1; }
             "--optical-pixel-distance" => { optical_pixel = args[i + 1].parse().unwrap_or(100); i += 2; }
+            "--sentieon-parity" => { sentieon_parity = true; i += 1; }
             "-h" | "--help" => {
-                eprintln!("usage: bskryb-qc --bam <in.bam> [--intervals <in.bed>] [--coverage-intervals <cov.bed>] [--sample <name>] [--out <out.json|->] [--genome-territory <N>] [--coverage-cap <N>] [--reference <genome.fa>] [--gc-windows <index.txt>] [--threads <N>] [--no-preseq] [--no-lorenz] [--no-lowpass] [--optical-pixel-distance <N>] [--interval-overlap]");
+                eprintln!("usage: bskryb-qc --bam <in.bam> [--intervals <in.bed>] [--coverage-intervals <cov.bed>] [--sample <name>] [--out <out.json|->] [--genome-territory <N>] [--coverage-cap <N>] [--reference <genome.fa>] [--gc-windows <index.txt>] [--threads <N>] [--no-preseq] [--no-lorenz] [--no-lowpass] [--optical-pixel-distance <N>] [--interval-overlap] [--sentieon-parity]");
                 return Ok(());
             }
             other => { eprintln!("unknown arg: {other}"); std::process::exit(2); }
@@ -1829,7 +1941,7 @@ fn run() -> std::io::Result<()> {
     if parallel {
         let mut merged = run_parallel_regions(
             &bam_path, &intervals, &cov_intervals, &ref_names, &ref_lengths,
-            genome_territory, coverage_cap, gcbias.as_ref(), threads, optical_pixel,
+            genome_territory, coverage_cap, gcbias.as_ref(), threads, optical_pixel, sentieon_parity,
         )?;
         first = merged.first;
         second = merged.second;
@@ -1883,20 +1995,20 @@ fn run() -> std::io::Result<()> {
 
         // primary reads only (skip secondary + supplementary)
         if flags.is_secondary() || flags.is_supplementary() {
+            if sentieon_parity {
+                if let Some(ref mut gb) = gcbias {
+                    gc_feed_secondary(&record, &intervals, &ref_names, gb);
+                }
+            }
             continue;
         }
 
-        // QualityYield: count over all primary reads (mapped or not), no interval filter,
-        // matching Picard CollectQualityYieldMetrics. PF only (skip vendor-failed).
-        if !flags.is_qc_fail() {
-            qy_reads += 1;
-            let q = record.quality_scores();
-            for &b in q.as_ref().iter() {
-                qy_total_bases += 1;
-                if b >= 20 { qy_q20_bases += 1; }
-                if b >= 30 { qy_q30_bases += 1; }
-                qual_hist[(b as usize).min(QUAL_HIST_LEN - 1)] += 1;
-            }
+        // QualityYield: by default over all primary reads (mapped or not), no interval
+        // filter, matching Picard CollectQualityYieldMetrics. PF only (skip vendor-failed).
+        // --sentieon-parity counts it after the interval gate instead (see below).
+        if !sentieon_parity {
+            qy_feed(&record, &mut qy_reads, &mut qy_total_bases, &mut qy_q20_bases,
+                    &mut qy_q30_bases, &mut qual_hist);
         }
 
         // preseq gc_extrap coverage binning: all primary mapped reads, no interval filter
@@ -2000,6 +2112,11 @@ fn run() -> std::io::Result<()> {
         };
         if !in_interval {
             continue;
+        }
+        // --sentieon-parity: QualityYield over exactly the reads AlignmentStat counts.
+        if sentieon_parity {
+            qy_feed(&record, &mut qy_reads, &mut qy_total_bases, &mut qy_q20_bases,
+                    &mut qy_q30_bases, &mut qual_hist);
         }
         // See process_record: coverage is scoped by its own (subset) interval list.
         let in_cov_interval = match place_contig {
@@ -2213,8 +2330,9 @@ fn run() -> std::io::Result<()> {
                 if chimeric { cat.chimeric_reads += 1; }
                 cat.chim_cube.0[chim_cube_bin(same_contig, fr_proper, read_rev, mate_rev, tlen, has_sa)] += 1;
 
-                // insert size: count each proper FR pair once via its forward mate (TLEN>0)
-                if properly_paired && fr_proper && tlen > 0 {
+                // insert size: each FR pair once via its forward mate (TLEN>0); which pairs
+                // qualify depends on --sentieon-parity (see insert_admits).
+                if insert_admits(sentieon_parity, properly_paired, flags.is_duplicate(), same_contig, fr_proper, tlen) {
                     let insert = tlen as u64;
                     insert_min = insert_min.min(insert);
                     insert_max = insert_max.max(insert);

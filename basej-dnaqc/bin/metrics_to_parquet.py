@@ -1,40 +1,26 @@
 #!/usr/bin/env python3
 """
-Aggregate dnaqc_summary Parquet writer for basej-dnaqc (rewrites.bio).
+Aggregate dnaqc_summary Parquet writer for basej-dnaqc.
 
-Collect-based rewrite (mirrors basej-methylqc-rs's methylqc_metrics_to_parquet.py):
-discovers samples from the *.rustqc.json staged in the work dir and merges, per
-sample, the bskryb-qc rustqc JSON (align/insert/coverage/chrM/quality-yield/gcbias/
-preseq/lorenz-gini), dupblaster stats (dedup_*), fastp JSON (fastp_*), read counts,
-the actual preseq tool ({sample}_preseq.txt override), and Ginkgo metrics/SegCopy/
-cnvSummarizer output (ginkgo_*) into the SAME dnaqc_summary schema (column names +
-types) as basej-dnaqc's QC_PLOTS. Keeping the schema identical means the
-Athena/Iceberg table is unchanged and the two pipelines can be compared directly.
+Discovers samples from the *.rustqc.json staged in the work dir and merges, per
+sample, the bskryb-qc JSON, dupblaster stats (dedup_*), fastp JSON (fastp_*), read
+counts, preseq output and Ginkgo metrics/SegCopy/cnvSummarizer output (ginkgo_*)
+into the dnaqc_summary schema shared with basej-dnaqc.
 
 Emits:
   - dnaqc_summary/workspace=*/workflow_id=*/biosample=*/output.parquet (per biosample)
   - {sample}_selected_metrics_mqc.txt   (MultiQC custom-content table)
   - dnaqc_all_metrics.tsv               (flat summary of all samples)
 
-QC scoring is the shared conjunctive 1-5 tier scheme (qc_scoring.py, a validated port of
-containers/qc_plots/scripts/qc_scoring.R), so qc_score/qc_status match what basej-dnaqc
-produces via dna_qc_plot.R for the same metrics.
+QC scoring uses the shared 1-5 tier scheme in qc_scoring.py (same rules as
+dna_qc_plot.R).
 
-Ginkgo ploidy is loaded from the initial Ginkgo metrics/SegCopy outputs, while
-MAPD_CNV and SKEW_CNV are loaded from the R cnvSummarizer output. These metrics
-feed the shared DNA QC scoring thresholds when Ginkgo runs.
+The Lorenz/Gini and ginkgo_* columns are additive to the dnaqc_summary table and need
+an Iceberg/Athena schema update before they are queryable.
 
-NOTE: the Lorenz/Gini columns (gini_coefficient_index, roc_lorenz_curve,
-total_covered_positions_of_genome, total_sequenced_bases,
-total_investigated_genomic_positions) and the ginkgo_* columns are additive vs the
-original dnaqc_summary and require Iceberg/Athena schema evolution before they are
-queryable.
-
-Attribution: reimplements metric parsing from Sentieon (AlignmentStat /
-InsertSizeMetricAlgo / GCBias / CoverageMetrics / QualityYield), Picard
-MarkDuplicates (via dupblaster, Fulcrum Genomics, MIT), fastp, and preseq.
-AI-assisted; validated versions and known gaps are documented in the
-container/module READMEs. Content rephrased for compliance.
+Attribution: metric definitions follow Sentieon (AlignmentStat / InsertSizeMetricAlgo /
+GCBias / CoverageMetrics / QualityYield), Picard MarkDuplicates (via dupblaster, Fulcrum
+Genomics, MIT), fastp, and preseq.
 """
 import argparse
 import glob
@@ -49,12 +35,10 @@ import pyarrow.parquet as pq
 import qc_scoring
 
 # Below this many reads the coverage-derived metrics measure depth rather than the cell, so it
-# is reported Inconclusive instead of failed. Matches dna_qc_plot.R's cutoff_reads_floor.
+# is reported Inconclusive instead of failed (dna_qc_plot.R's cutoff_reads_floor).
 DEPTH_FLOOR_READS = 1e6
 
-# Modular chimera classification: bskryb-qc emits the chimera_cube; named mechanism
-# classes are defined in chimera_classes.yaml and applied via chimera_classify.py
-# (co-located in bin/). Falls back gracefully if unavailable.
+# Optional chimera classification of the bskryb-qc chimera_cube (chimera_classify.py).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from chimera_classify import classify_cube, load_ruleset
@@ -68,7 +52,7 @@ CHIM_CLASSES = ["proper", "interchromosomal", "local_inverted_hairpin", "inverte
 
 
 def chimera_class_fields(m):
-    """Per-class chimera fractions (chim_class_<name>_pct) from the rustqc chimera_cube."""
+    """Per-class chimera fractions (chim_class_<name>_pct) from the chimera_cube."""
     if classify_cube is None:
         return {}
     cube = m.get("chimera_cube")
@@ -80,13 +64,8 @@ def chimera_class_fields(m):
     except Exception:
         return {}
 
-# Type lists copied from basej-dnaqc so Parquet types stay identical (subset),
-# plus the additive ginkgo_* columns (mirrors basej-methylqc-rs).
-#
-# qc_label and blocking_metric are additive too: the tier name, and the condition that held
-# the cell back so no score is unexplained. Additive columns are safe for Iceberg, but the
-# dnaqc_summary table schema must still be evolved before they are queryable - see the
-# "Metrics Parquet schema changes" section of .kiro/steering/pipeline-dev.md.
+# Parquet column types; must match the dnaqc_summary table schema.
+# qc_label is the tier name; blocking_metric is the condition that held the cell back.
 _str_cols = ['biosample', 'dataset_id', 'pipeline', 'pipeline_version',
              'molecule_type', 'workflow_id', 'workspace', 'user',
              'ginkgo_cnv_mapd', 'ginkgo_cnv_skew', 'ginkgo_ploidy', 'qc_status',
@@ -105,7 +84,7 @@ _double_cols = ['align_pf_mismatch_rate', 'align_pf_hq_error_rate', 'align_pf_in
                 'gc_at_dropout', 'gc_gc_dropout', 'gc_gc_nc_0_19', 'gc_gc_nc_20_39',
                 'gc_gc_nc_40_59', 'gc_gc_nc_60_79', 'gc_gc_nc_80_100',
                 'insert_median', 'insert_size', 'insert_mean', 'insert_std',
-                'insert_median_absolute_deviation', 'insert_min', 'insert_max',  # double, as basej-dnaqc
+                'insert_median_absolute_deviation', 'insert_min', 'insert_max',  # double
                 'gini_coefficient_index', 'roc_lorenz_curve', 'ginkgo_average_ploidy']
 _double_cols += ['fastp_q20_rate', 'fastp_q30_rate', 'fastp_gc_content',
                  'fastp_q30_rate_after', 'fastp_duplication_rate',
@@ -158,21 +137,15 @@ def parse_fastp(path):
 
 
 def parse_dupblaster(path):
-    """Parse dupblaster's `--stats` per-library TSV (Fulcrum Genomics dupblaster,
-    MIT; Rust successor to samblaster / Picard MarkDuplicates by the original
-    Picard MarkDuplicates author).
+    """Parse dupblaster's `--stats` per-library TSV.
 
     Columns used: mapped_pairs, duplicate_pairs, frac_duplicates,
     estimated_library_size. Rows are one-per-library; for the single-library QC
     input we sum pair counts across data rows (ignoring an empty "Unknown Library"
     row) and take a read-weighted duplication fraction.
 
-    NOTE: dupblaster marks duplicates but does NOT parse flow-cell coordinates, so
-    it cannot split optical vs PCR duplicates. The optical subset is recomputed
-    downstream by bskryb-qc (Picard/Sentieon OpticalDuplicateFinder, pixel distance
-    100) and merged into dedup_read_pair_optical_duplicates / pct_optical_duplicates /
-    pct_pcr_duplicates by the caller. These placeholders (0) are the fallback when no
-    rustqc optical block is present."""
+    dupblaster does not split optical vs PCR duplicates; the caller fills the optical
+    fields from bskryb-qc. The zeros here are the fallback when that is missing."""
     out = {
         "dedup_read_pairs_examined": 0,
         "dedup_read_pair_duplicates": 0,
@@ -221,9 +194,8 @@ def parse_dupblaster(path):
     frac_dup = (frac_num / frac_den) if frac_den else 0.0
 
     # Single-end input (Ultima CRAM path): no pairs, every mapped read is an "orphan".
-    # Picard reports these as UNPAIRED_READS_EXAMINED / UNPAIRED_READ_DUPLICATES and
-    # PERCENT_DUPLICATION = dups / examined. Paired runs never take this branch, so their
-    # numbers are unchanged.
+    # Report them like Picard: UNPAIRED_READS_EXAMINED / UNPAIRED_READ_DUPLICATES and
+    # PERCENT_DUPLICATION = dups / examined.
     if mapped_pairs == 0:
         orphans = sum(col(row, "mapped_orphans", int) for row in rows[1:])
         orphan_dups = sum(col(row, "duplicate_orphans", int) for row in rows[1:])
@@ -253,9 +225,8 @@ def parse_read_counts(path):
 
 
 def parse_preseq(sample):
-    """Library complexity from the actual preseq tool ({sample}_preseq.txt, one line =
-    gc_extrap last point). Preferred over bskryb-qc's port, which reflects the minibwa
-    read set rather than the Sentieon rmdup baseline. Returns int or None."""
+    """Library complexity from preseq ({sample}_preseq.txt, one line = gc_extrap last
+    point). Preferred over bskryb-qc's estimate. Returns int or None."""
     for f in glob.glob(f"{sample}_preseq.txt") or glob.glob(f"{sample}*_preseq.txt"):
         try:
             with open(f) as fh:
@@ -269,9 +240,7 @@ def parse_preseq(sample):
 
 def alignment_category(m):
     """AlignmentStat row used for the align_* columns: PAIR for paired-end data, falling
-    back to UNPAIRED for single-end (Ultima) input - the same PAIR -> UNPAIRED preference
-    basej-dnaqc's QC_PLOTS applies to Sentieon/Picard AlignmentStat. bskryb-qc >= 0.1.4
-    emits UNPAIRED only when single-end reads are present."""
+    back to UNPAIRED for single-end (Ultima) input."""
     stats = m.get("alignment_stat", {})
     pair = stats.get("PAIR", {})
     if pair.get("TOTAL_READS", 0):
@@ -281,15 +250,14 @@ def alignment_category(m):
 
 
 def rustqc_fields(m):
-    """Map the bskryb-qc rustqc JSON dict to the align_/insert_/gc_/cov_/sentieon_/
-    lorenz/preseq columns (same key->column mapping as basej-dnaqc's QC_PLOTS)."""
+    """Map the bskryb-qc JSON dict to the align_/insert_/gc_/cov_/sentieon_/
+    lorenz/preseq columns."""
     pair = alignment_category(m)
     # PCT_CHIMERAS component breakdown (bskryb-qc CHIMERAS_BREAKDOWN); a read may
     # satisfy several categories so counts can sum above the union total.
     chim = pair.get("CHIMERAS_BREAKDOWN", {})
     ins = m.get("insert_size", {})
-    # Single-end input (Ultima CRAM) has no insert-size distribution: report null, not 0
-    # (same as basej-wgsqc and the Picard path of basej-dnaqc).
+    # Single-end input (Ultima CRAM) has no insert-size distribution: report null, not 0.
     single_end = not ins.get("READ_PAIRS")
     contig = m.get("contig", {})
     qy = m.get("quality_yield", {})
@@ -301,7 +269,7 @@ def rustqc_fields(m):
     aligned = pair.get("PF_READS_ALIGNED", 0)
 
     return {
-        # alignment (from Rust single pass)
+        # alignment
         "align_total_reads": total,
         "align_pf_reads": total,               # PF == total (no vendor-fail reads)
         "align_pf_reads_aligned": aligned,
@@ -325,7 +293,7 @@ def rustqc_fields(m):
         "align_chim_large_insert_pct": chim.get("large_insert_gt_100kb_pct", 0.0),
         "align_chim_split_sa": chim.get("split_read_sa_tag", 0),
         "align_chim_split_sa_pct": chim.get("split_read_sa_tag_pct", 0.0),
-        # derived convenience columns (match basej-dnaqc names)
+        # derived convenience columns
         "pct_aligned": (aligned / total) if total else 0.0,
         "pct_pf": 1.0 if total else 0.0,
         "pct_error": pair.get("PF_MISMATCH_RATE", 0.0),
@@ -357,9 +325,9 @@ def rustqc_fields(m):
         "gc_gc_nc_40_59": gc.get("GC_NC_40_59"),
         "gc_gc_nc_60_79": gc.get("GC_NC_60_79"),
         "gc_gc_nc_80_100": gc.get("GC_NC_80_100"),
-        # preseq library complexity (gc_extrap bootstrap-median reimplementation)
+        # preseq library complexity (overridden by the preseq tool when available)
         "preseq_count": ps.get("preseq_count"),
-        # Lorenz-curve coverage evenness / Gini (bam-lorenz-coverage reproduction)
+        # Lorenz-curve coverage evenness / Gini
         "gini_coefficient_index": lz.get("gini_coefficient_index"),
         "roc_lorenz_curve": lz.get("roc_lorenz_curve"),
         "total_covered_positions_of_genome": lz.get("total_covered_positions_of_genome"),
@@ -459,26 +427,37 @@ def main():
     ap.add_argument("--cnv-summary", default=None)
     args = ap.parse_args()
 
-    # Discover samples from the rustqc JSONs staged in the work dir.
+    # Discover samples from the *.rustqc.json files staged in the work dir.
     samples = sorted(os.path.basename(p)[:-len(".rustqc.json")]
                      for p in glob.glob("*.rustqc.json"))
     if not samples:
         raise SystemExit("ERROR: no *.rustqc.json files found")
     print(f"Found {len(samples)} samples: {samples}")
 
+    rustqc = {}
+    for sample in samples:
+        with open(f"{sample}.rustqc.json") as fh:
+            rustqc[sample] = json.load(fh)
+    # A cell with no aligned reads has an empty BAM, so Ginkgo produces no CNV row for it.
+    no_aligned = {s for s in samples
+                  if not alignment_category(rustqc[s]).get("PF_READS_ALIGNED", 0)}
+
     ploidy_by_sample, avg_ploidy_by_sample = load_ginkgo(args.ginkgo_metrics, args.segcopy)
     mapd_by_sample, skew_by_sample = load_cnv_summary(args.cnv_summary)
     if args.cnv_summary:
-        missing = [sample for sample in samples if sample not in mapd_by_sample]
+        missing = [s for s in samples if s not in mapd_by_sample and s not in no_aligned]
         if missing:
             raise SystemExit(
                 "ERROR: CNV summary is missing expected sample(s): "
                 f"{', '.join(missing)}; regenerate it for every Rust QC sample."
             )
+        skipped = sorted(no_aligned - set(mapd_by_sample))
+        if skipped:
+            print(f"Warning: no aligned reads, no CNV row (QC FAIL no_reads): {skipped}")
         cnv_rows = [
             {"ginkgo_cnv_mapd": mapd_by_sample[sample],
              "ginkgo_cnv_skew": skew_by_sample[sample]}
-            for sample in samples
+            for sample in samples if sample in mapd_by_sample
         ]
         qc_scoring.require_metric(
             cnv_rows, ("ginkgo_cnv_mapd", "ginkgo_cnv_skew"), "CNV summary"
@@ -497,8 +476,7 @@ def main():
             "workspace": args.workspace,
         }
 
-        with open(f"{sample}.rustqc.json") as fh:
-            m = json.load(fh)
+        m = rustqc[sample]
         summary.update(rustqc_fields(m))
         summary.update(chimera_class_fields(m))
 
@@ -507,22 +485,18 @@ def main():
         summary.update(parse_dupblaster(f"{sample}.dupblaster.tsv"))
         summary.update(parse_read_counts(f"{sample}_read_counts.txt"))
 
-        # No FASTQ on the Ultima CRAM path, so no fastp JSON: report Q20/Q30 from the
-        # rustqc QualityYield instead (same fallback as basej-dnaqc's QC_PLOTS).
+        # No fastp JSON on the Ultima CRAM path: take Q20/Q30 from QualityYield instead.
         if "fastp_q30_rate" not in summary:
             summary["fastp_q20_rate"] = summary.get("sentieon_q20_rate")
             summary["fastp_q30_rate"] = summary.get("sentieon_q30_rate")
 
-        # Override bskryb-qc preseq_count with the actual preseq tool when staged.
+        # Prefer the preseq tool's count when staged.
         _preseq = parse_preseq(sample)
         if _preseq is not None:
             summary["preseq_count"] = _preseq
 
-        # Optical-duplicate split. dupblaster marks duplicates but does not parse
-        # flow-cell coordinates, so bskryb-qc recomputes the optical subset from read
-        # names (Picard/Sentieon OpticalDuplicateFinder, pixel distance 100). Split the
-        # total duplication into optical vs PCR to match Sentieon Dedup's
-        # READ_PAIR_OPTICAL_DUPLICATES.
+        # Split total duplication into optical (from bskryb-qc, which parses read-name
+        # coordinates; pixel distance 100) and PCR.
         optical = int(m.get("optical", {}).get("read_pair_optical_duplicates", 0))
         read_pairs_examined = summary.get("dedup_read_pairs_examined", 0) or 0
         frac_dup = summary.get("dedup_pct_duplication", 0.0) or 0.0
@@ -540,12 +514,7 @@ def main():
         summary["ginkgo_ploidy"] = ploidy_by_sample.get(sample)
         summary["ginkgo_average_ploidy"] = avg_ploidy_by_sample.get(sample)
 
-        # ---- QC tier ----
-        #
-        # Same rules basej-dnaqc applies via dna_qc_plot.R, from qc_scoring.py, which is
-        # validated against the R library (15000/15000 on randomised inputs, see
-        # tests/test_qc_scoring.py). Applied here because this pipeline writes Parquet
-        # straight from the Rust single pass and never invokes R for final aggregation.
+        # ---- QC tier (same rules as dna_qc_plot.R) ----
         verdict = qc_scoring.assign_tier(
             summary,
             qc_scoring.spec_dna(),
@@ -558,10 +527,10 @@ def main():
         summary["qc_label"] = verdict["qc_label"]
         summary["blocking_metric"] = verdict["blocking_metric"]
 
-        # A zero-read cell is an outright FAIL with no score, matching basej-dnaqc. The tier
-        # scoring would call it Inconclusive (below the depth floor), which is defensible, but
-        # both pipelines feed the same Athena table so they must agree.
-        if int(qc_scoring.qc_numeric(summary.get("total_reads")) or 0) == 0:
+        # A cell with no reads, or none aligned, is an outright FAIL with no score
+        # (the tier scoring alone would call it Inconclusive).
+        if (int(qc_scoring.qc_numeric(summary.get("total_reads")) or 0) == 0
+                or sample in no_aligned):
             summary["qc_status"] = "FAIL"
             summary["qc_score"] = None
             summary["qc_label"] = None
@@ -588,11 +557,8 @@ def main():
                        os.path.join(out_dir, "output.parquet"))
         all_summaries.append(summary)
 
-        # MultiQC custom-content table (subset of columns). The chimera breakdown
-        # pct columns sit next to PCT_CHIMERAS (matches basej-methylqc-rs).
-        # Higher-level chimera topology classification (chim_class_*) is appended at
-        # the END of the table so the existing column order stays stable. One column
-        # per named mechanism class from chimera_classes.yaml (CHIM_CLASSES order).
+        # MultiQC custom-content table (subset of columns). chim_class_* columns go at
+        # the end so the existing column order stays stable.
         chim_class_titles = {
             "proper": "ChimCls_Proper_pct",
             "interchromosomal": "ChimCls_Interchrom_pct",
@@ -609,9 +575,8 @@ def main():
                 "Chim_LargeInsert_pct", "Chim_SplitSA_pct", "chrM", "MAPD_CNV",
                 "SKEW_CNV", "Gini_Coefficient", "TotalReads", "FinalReads", "insert_size", "pct_duplication",
                 "fastp_q30_rate", "pct_aligned", "sentieon_q30_rate"] + chim_class_cols
-        # Raw numeric values; display precision is controlled by the per-column
-        # `headers.format` block below so small rate metrics are not rounded to
-        # 0.00 by MultiQC's default {:,.1f} formatting.
+        # Raw values; per-column `headers.format` below sets precision so small rates
+        # are not shown as 0.0 by MultiQC's default format.
         def _num(v):
             return "" if v is None else v
         vals = [sample, summary.get("qc_status") or "NA",
@@ -672,7 +637,7 @@ def main():
 
     all_df = pd.DataFrame(all_summaries)
     all_df.to_csv("dnaqc_all_metrics.tsv", sep="\t", index=False)
-    # Per-biosample QC verdict index (same columns as basej-dnaqc's QC_PLOTS output).
+    # Per-biosample QC verdict index.
     all_df[["biosample", "qc_status", "pipeline", "pipeline_version"]].rename(
         columns={"biosample": "biosampleName"}
     ).to_csv("per_biosample_status.csv", index=False)
