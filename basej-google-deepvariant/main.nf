@@ -1,4 +1,5 @@
 nextflow.enable.dsl=2
+include { validateParameters } from 'plugin/nf-schema'
 
 // ============================================================================
 // BASEJ-GOOGLE-DEEPVARIANT: Google DeepVariant Variant Calling Pipeline
@@ -258,6 +259,10 @@ workflow {
         exit 1, "ERROR: --input_csv parameter is required"
     }
 
+    // nf-schema: validate params against this pipeline's nextflow_schema.json.
+    // Loading the plugin (conf/plugins.config) does not validate on its own.
+    validateParameters()
+
     if (params.genome != "GRCh38") {
         log.warn "basej-google-deepvariant has only been validated on GRCh38; --genome=${params.genome} may not have a matching DV model or population VCFs."
     }
@@ -389,18 +394,22 @@ workflow {
 // Paths mirror the basej-wgs convention so resumed runs republish cached
 // outputs to workflow_outputs/<workspace>/<workflow_id>/ for the original id.
 //
-// The VCF/gVCF tree is keyed by workspace only (NOT by workflow_id), so the
-// `tool=` segment carries the model name as well as the DeepVariant version:
-//   vcf/<workspace>/dna/tool=deepvariant-1.8.0-bioskrybv1/<sample>_deepvariant.vcf.gz
-//   vcf/<workspace>/dna/tool=deepvariant-1.8.0-bioskrybv2/<sample>_deepvariant.vcf.gz
-// Without the model name both models write the same object name to the same
-// prefix, so running bioskrybv1 and bioskrybv2 over the same biosamples has one
-// silently overwrite the other. Downstream consumers resolve VCFs through the
-// published index/vcf.csv (absolute paths), not by reconstructing this prefix,
-// so the extra segment is transparent to them.
+// The VCF/gVCF tree is keyed by workspace, tool+model AND workflow_id:
+//   vcf/<workspace>/dna/tool=deepvariant-1.8.0-bioskrybv1/workflow_id=<id>/<sample>_deepvariant.vcf.gz
+//   vcf/<workspace>/dna/tool=deepvariant-1.8.0-bioskrybv2/workflow_id=<id>/<sample>_deepvariant.vcf.gz
+// The model name keeps bioskrybv1 and bioskrybv2 apart; the workflow_id segment
+// keeps two runs of the same model over the same biosamples apart (without it
+// the later run silently overwrites the earlier one's VCFs, and the earlier
+// run's index/vcf.csv then points at the later run's files). It is the same
+// params.workflow_id used for workflow_outputs/, so data, index and tags always
+// agree. A resumed run keeps its original workflow_id (resume_workflow_id), so
+// it republishes into its own folder.
+// Downstream consumers resolve VCFs through the published index/vcf.csv
+// (absolute paths), not by reconstructing this prefix, so the extra segments
+// are transparent to them.
 output {
     vcf_files {
-        path "vcf/${params.workspace}/dna/tool=deepvariant-${params.deepvariant_version}-${params.deepvariant_model_type}"
+        path "vcf/${params.workspace}/dna/tool=deepvariant-${params.deepvariant_version}-${params.deepvariant_model_type}/workflow_id=${params.workflow_id}"
         index {
             path "workflow_outputs/${params.workspace}/${params.workflow_id}/index/vcf.csv"
             header true
@@ -417,7 +426,7 @@ output {
     }
 
     gvcf_files {
-        path "vcf/${params.workspace}/dna/tool=deepvariant-${params.deepvariant_version}-${params.deepvariant_model_type}/gvcf"
+        path "vcf/${params.workspace}/dna/tool=deepvariant-${params.deepvariant_version}-${params.deepvariant_model_type}/workflow_id=${params.workflow_id}/gvcf"
         index {
             path "workflow_outputs/${params.workspace}/${params.workflow_id}/index/gvcf.csv"
             header true

@@ -1,4 +1,5 @@
 nextflow.enable.dsl=2
+include { validateParameters } from 'plugin/nf-schema'
 
 // ============================================================================
 // BASEJ-RNAPROTEINQC: Single-Cell RNA + Protein (ADT) QC Pipeline (ResolveDOGMA)
@@ -24,7 +25,7 @@ process SAMTOOLS_SUBSAMPLE_CRAM {
 
     output:
     tuple val(sample_name), path("${sample_name}.cram"), path("${sample_name}.cram.crai"), emit: cram
-    tuple val(sample_name), env(TOTAL_READS), env(FINAL_READS), emit: read_counts
+    tuple val(sample_name), env('TOTAL_READS'), env('FINAL_READS'), emit: read_counts
     path("${sample_name}_read_counts.txt"), emit: read_counts_file
 
     script:
@@ -125,7 +126,7 @@ process SEQKIT_SAMPLE {
 
     output:
     tuple val(sample_name), path("${sample_name}_subsampled_R*.fastq.gz"), emit: reads
-    tuple val(sample_name), env(TOTAL_READS), env(FINAL_READS), emit: read_counts
+    tuple val(sample_name), env('TOTAL_READS'), env('FINAL_READS'), emit: read_counts
     path("${sample_name}_read_counts.txt"), emit: read_counts_file
 
     script:
@@ -1749,6 +1750,10 @@ PYEOF
 // ============================================================================
 workflow {
     main:
+    // nf-schema: validate params against this pipeline's nextflow_schema.json.
+    // Loading the plugin (conf/plugins.config) does not validate on its own.
+    validateParameters()
+
     // Validate required parameters
     if (!params.input_csv) {
         exit 1, "ERROR: --input_csv parameter is required"
@@ -2097,7 +2102,7 @@ workflow {
 // ============================================================================
 output {
     bam_files {
-        path "bam/${params.workspace}/rna/tool=star"
+        path "bam/${params.workspace}/rna/tool=star/workflow_id=${params.workflow_id}"
         index {
             path "workflow_outputs/${params.workspace}/${params.workflow_id}/index/bam.csv"
             header true

@@ -83,8 +83,13 @@ RUN apt-get update -y && \
         python3-tqdm \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Install pyarrow via pip
-RUN pip3 install --break-system-packages --no-cache-dir pyarrow
+# Install pyarrow via pip, pinned to the version in the published
+# custom_r_qcplots_0.3.0 image. numpy/pandas come from Ubuntu 24.04 APT
+# (numpy 1.26.4, pandas 2.1.4); pyarrow >= 26.0.0 refuses to import with
+# NumPy < 2.0. pyarrow is the only pip-installed package (no pip deps).
+# The import check fails the build instead of CREATE_HTSEQ_MATRIX at runtime.
+RUN pip3 install --break-system-packages --no-cache-dir pyarrow==23.0.1 && \
+    python3 -c "import numpy, pandas, pyarrow, pyarrow.parquet; print('numpy', numpy.__version__, 'pandas', pandas.__version__, 'pyarrow', pyarrow.__version__)"
 
 # Add CRAN repository and install R
 RUN wget -qO- https://cloud.r-project.org/bin/linux/ubuntu/marutter_pubkey.asc \

@@ -11,6 +11,7 @@ SUMMARY="$LOGDIR/SUMMARY.log"
 # folder:image_tag  (x86 only)
 BUILDS=(
   "custom_snp_somatic_filter_sequoia_feb2026:basejumper_custom_snp_somatic_filter_sequoia_feb2026"
+  "custom_snp_somatic_filter_sequoia_feb2026_1:basejumper_custom_snp_somatic_filter_sequoia_feb2026_1"   # needs basejumper_custom_snp_somatic_filter_sequoia_feb2026 (above)
   "sigprofiler-0.1.0:basejumper_sigprofiler-0.1.0"
 )
 

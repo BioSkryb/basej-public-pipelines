@@ -3,8 +3,7 @@
 Adapt basej-dnaqc outputs to the inputs of the shared DNA QC R plotting scripts
 (custom_r_qcplots: dna_qc_plot.R, function_cnv_quadrants_qc.R).
 
-The R scripts were written against basej-dnaqc's combined_selected_metrics table, so this
-only renames dnaqc_summary columns to the names those scripts read and writes a metadata
+Renames dnaqc_summary columns to the names the R scripts read and writes a metadata
 CSV keyed by biosampleName. No metric is recomputed here.
 
   --summary   dnaqc_all_metrics.tsv (METRICS_TO_PARQUET)
@@ -24,10 +23,9 @@ Column mapping (dnaqc_summary -> R):
   insert_size        -> insert_size
   fastp_q30_rate     -> fastp_q30_rate
 
-A missing SKEW_CNV is filled with the legacy 999 sentinel (as basej-dnaqc's QC_PLOTS does),
-so the R tier for such a cell fails the skew gate. qc_scoring.py treats the same cell as
-Inconclusive; compare_qc_scores.py reports any resulting disagreement. The Python verdict
-is the one written to Parquet / per_biosample_status.
+A missing SKEW_CNV is filled with the 999 sentinel, so the R tier for such a cell fails
+the skew gate while qc_scoring.py calls it Inconclusive; compare_qc_scores.py reports the
+disagreement. The qc_scoring.py verdict is the one written to Parquet.
 """
 import argparse
 import sys
@@ -62,10 +60,8 @@ def build_metrics(summary_path):
                         for src, dst in RENAME.items()})
     for col in NUMERIC:
         out[col] = pd.to_numeric(out[col], errors="coerce")
-    # cnvSummarizer.R leaves SKEW_CNV NA when a cell has too few segments to measure
-    # unevenness (e.g. chr22-only data). basej-dnaqc's QC_PLOTS fills it with the 999
-    # sentinel before calling the R scripts (qc_require_metric aborts on an all-NA
-    # column); keep that behaviour so the plots match the legacy pipeline.
+    # SKEW_CNV is NA when a cell has too few segments; the R scripts abort on an
+    # all-NA column, so fill with the sentinel.
     out["SKEW_CNV"] = out["SKEW_CNV"].fillna(SKEW_SENTINEL)
     out["TotalReads"] = out["total_reads"]
     return out

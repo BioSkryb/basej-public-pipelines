@@ -1,8 +1,8 @@
 {
-    "$schema": "http://json-schema.org/draft-07/schema",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://github.com/BioSkryb/basej-public-pipelines/basej-wgs/nextflow_schema.json",
     "title": "basej-wgsqc pipeline parameters",
-    "description": "Single-pass Rust WGS QC (rewrites.bio rewrite of the basej-wgs FASTQ path): minibwa + dupblaster + bskryb-qc. ARM/NEON or x86/SSE, no Sentieon license.",
+    "description": "Single-pass Rust WGS QC (rewrites.bio rewrite of the basej-wgs FASTQ path): bwa-mem3 + dupblaster + bskryb-qc. ARM/NEON or x86, no Sentieon license.",
     "type": "object",
     "additionalProperties": true,
     "definitions": {
@@ -59,9 +59,13 @@
                     "default": "GRCh38",
                     "description": "Reference genome key from conf/genomes.config."
                 },
-                "minibwa_index": {
+                "bwamem3_index": {
                     "type": "string",
-                    "description": "minibwa index prefix (.mbw + .l2b), built once with minibwa-rs index."
+                    "description": "bwa-mem3 index prefix (<prefix>.bwt.2bit.64, .pac, .ann, .amb). A bwa-mem2 index is reused as-is."
+                },
+                "bwamem3_alt": {
+                    "type": "string",
+                    "description": "ALT contig list staged as <bwamem3_index>.alt so bwa-mem3 is ALT-aware (as Sentieon is on the GATK bundle). 'none' aligns ALT-unaware."
                 },
                 "intervals": {
                     "type": "string",
@@ -78,8 +82,7 @@
                 "genome_territory": {
                     "type": "integer",
                     "minimum": 1,
-                    "default": 2745186691,
-                    "description": "Non-N territory represented by the configured WGS coverage intervals. GRCh38 wgs_coverage_regions = 2745186691."
+                    "description": "Non-N territory represented by the configured WGS coverage intervals. Defaults to the genome's value in genomes.config (GRCh38: 2745186691; GRCm39: 2649938115)."
                 },
                 "reference_fasta": {
                     "type": "string",
@@ -174,6 +177,41 @@
                         "x86"
                     ],
                     "description": "CPU architecture of the container images. The public release is x86_64 only."
+                },
+                "bwamem3_batch_bases": {
+                    "type": "integer",
+                    "minimum": 1000000,
+                    "default": 160000000,
+                    "description": "bwa-mem3 -K: bases per batch. Pins output independent of thread count; larger batches need more RAM (Sentieon uses 2500000000)."
+                },
+                "qc_default_malloc_arenas": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Run bskryb-qc in ALIGN_DEDUP_QC without the MALLOC_ARENA_MAX=2 cap used for the align/sort pipe. Removes malloc lock contention; does not change results."
+                },
+                "align_size_by_input": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Give WGS samples whose FASTQ pair is smaller than align_small_max_gb an extra first ALIGN_DEDUP_QC attempt on the 16-vCPU tier; later attempts use today's sizing. Does not change results."
+                },
+                "align_small_max_gb": {
+                    "type": "number",
+                    "minimum": 0,
+                    "default": 6,
+                    "description": "Combined gzip size (GB) of R1+R2 below which align_size_by_input applies (~67 bytes/read for 2x150, so 6 GB is ~90M reads)."
+                },
+                "fused_container_version": {
+                    "type": "string",
+                    "default": "0.1.2",
+                    "enum": [
+                        "0.1.2"
+                    ],
+                    "description": "Fused image for ALIGN_DEDUP_QC and CRAM_QC. 0.1.1 ships bskryb-qc 0.1.6 (one indexed BAM reader per worker instead of one per contig); same results, faster QC. 0.1.2 ships bskryb-qc 0.1.7, which adds --sentieon-parity (see sentieon_parity_metrics)."
+                },
+                "sentieon_parity_metrics": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "With fused_container_version 0.1.2: compute QualityYield over the AlignmentStat intervals, insert size as Picard/Sentieon (no duplicates, no proper-pair requirement) and GC bias including secondary alignments. Changes those metrics only, never the QC gates. No effect with older fused images."
                 }
             }
         },

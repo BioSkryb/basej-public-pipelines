@@ -14,10 +14,12 @@ SUMMARY="$LOGDIR/SUMMARY.log"
 BUILDS=(
   "seqkit:basejumper_seqkit-2.13.0"
   "samtools:basejumper_samtools-1.23.1"
-  "minibwa-rustqc:basejumper_minibwa-rustqc_0.1.5"
+  "bwamem3-rustqc:basejumper_bwamem3-rustqc_0.1.2"
   "bskryb-rustqc:basejumper_bskryb-rustqc-x86_0.1.5"
   "preseq_bam2mr:basejumper_preseq_bam2mr_0.1"
   "ginkgo:basejumper_ginkgo_0.3.1"
+  "ginkgo-bincounts:basejumper_ginkgo-bincounts_0.1.0"   # needs basejumper_ginkgo_0.3.1 (above)
+  "ginkgo-call:basejumper_ginkgo-call_0.1.0"             # needs basejumper_ginkgo_0.3.1 (above)
   "ginko_parser:basejumper_ginko_parser_0.2.1"
   "custom_parabricks-metrics:basejumper_custom_parabricks-metrics_1.0.3"
   "custom_r_qcplots:basejumper_custom_r_qcplots_0.3.0"

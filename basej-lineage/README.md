@@ -78,6 +78,11 @@ nextflow run main.nf --lineage_csv /path/to/lineage_inputs.csv
 The manifest format is `group,param,path` (one row-set per group). The pipeline
 uses the first group and warns if additional groups are present.
 
+Params passed explicitly (e.g. `--nr_matrix`) override the manifest. One
+exception: if `--input_csv` is set but its header has no `vcf` column (for
+example a FASTQ sample sheet), the manifest's `input_csv` is used and a warning
+is logged.
+
 **Precedence:** Explicit CLI params always override manifest values. For example,
 passing `--lineage_csv ... --nr_matrix /my/override.tsv` will use the override for
 `nr_matrix` while still resolving the other params from the manifest.
@@ -87,7 +92,7 @@ passing `--lineage_csv ... --nr_matrix /my/override.tsv` will use the override f
 Alternatively, provide the pre-built matrices and per-sample VCFs directly (these are
 produced by the `basej-somatic` pipeline):
 
-- `--nr_matrix` / `--nv_matrix` — paired NR/NV matrices (rows = `CHROM_POS_REF_ALT`, cols = samples). **Required.** Use the `basej-somatic` **`PlusMandatoryNonEmpty`** scheme from the `downstream_inputs/downstream_inputs_<group>/` bundle (`<group>_NR_...PlusMandatoryNonEmpty.tsv`), **not** the `ForPhylogeny` scheme: the pre-selected `ForPhylogeny` matrix is placed in full by the phylogeny step, which leaves the variant-placement step empty and skips the VAF/digital heatmaps.
+- `--nr_matrix` / `--nv_matrix` — paired NR/NV matrices (rows = `CHROM_POS_REF_ALT`, cols = samples). **Required.** Use a `basej-somatic` scheme from the `downstream_inputs/downstream_inputs_<group>/` bundle: `PlusMandatoryNonEmpty` (the `lineage_csv` default, `<group>_NR_...PlusMandatoryNonEmpty.tsv`) or `ForPhylogeny`. The phylogeny step places every variant of a `ForPhylogeny` matrix, so the variant-placement step has nothing left to place and writes `*_placement_no_results`; the VAF/digital heatmaps are then drawn from the phylogeny step's placed variants and tree.
 - `--binary_matrix` — binarized variant×sample matrix (0/1), same `PlusMandatoryNonEmpty` scheme. Required for the mutational-signature branch (skipped when unset).
 - Per-sample annotated VCFs, via **either**:
   - `--input_csv` — CSV with header `biosampleName,vcf,vcf_index`, or

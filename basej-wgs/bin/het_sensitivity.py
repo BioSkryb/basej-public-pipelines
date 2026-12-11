@@ -1,31 +1,22 @@
 #!/usr/bin/env python3
 """Theoretical het-SNP sensitivity, ported from Picard's TheoreticalSensitivity.
 
-basej-wgs gets HET_SNP_SENSITIVITY / HET_SNP_Q for free: Sentieon's WgsMetricsAlgo writes
-them into its metrics file and the pipeline just reads the columns. bskryb-qc has no such
-model, so the two fields were the only values in the shared 97-field wgsqc_summary schema
-that the Rust producer left null. This reimplements the model over the two histograms
-bskryb-qc now emits (quality_yield.QUALITY_HISTOGRAM, coverage.DEPTH_HISTOGRAM).
-
-Faithful to picard/analysis/TheoreticalSensitivity.java as called from WgsMetrics.java:
+Computes HET_SNP_SENSITIVITY / HET_SNP_Q from the two histograms bskryb-qc emits
+(quality_yield.QUALITY_HISTOGRAM, coverage.DEPTH_HISTOGRAM), following
+picard/analysis/TheoreticalSensitivity.java as called from WgsMetrics.java:
 
     depthDoubleArray = normalizeHistogram(depthHistogram)     # no trimDistribution
     baseQDoubleArray = normalizeHistogram(baseQHistogram)
     HET_SNP_SENSITIVITY = hetSNPSensitivity(depth, baseQ, SAMPLE_SIZE, LOG_ODDS_THRESHOLD=3.0)
     HET_SNP_Q           = QualityUtil.getPhredScoreFromErrorProbability(1 - sensitivity)
 
-Not bit-exact with Picard, and not expected to be: the estimator is Monte Carlo over a
-stochastic-acceptance roulette wheel seeded with java.util.Random(51), and Java's RNG
-stream cannot be reproduced from numpy. Validated instead against Sentieon's published
-values -- feeding Sentieon's own depth histogram for ResolveOMEv2.0-384-WGS-B4 reproduces
-0.96483 against its reported 0.96628 (-0.15%), with HET_SNP_Q identical at 15. Monte Carlo
-noise is not the limiting factor there: across 8 seeds the spread is 1e-4.
+Not bit-exact with Picard: the estimator is Monte Carlo seeded with java.util.Random(51),
+whose stream cannot be reproduced from numpy. Seed-to-seed spread is ~1e-4.
 
-One deliberate deviation: Picard feeds its *unfiltered* depth histogram, whereas
+One deliberate deviation: Picard uses its *unfiltered* depth histogram, whereas
 coverage.DEPTH_HISTOGRAM is the high-quality (post MAPQ/baseQ/overlap) depth that also
-produces our MEAN_COVERAGE and PCT_*X. Using it keeps every coverage-derived field on one
-consistent depth definition, and biases sensitivity slightly low (conservative) rather than
-high -- scaling depth up by B4's PCT_EXC_TOTAL overshoots Sentieon's value.
+produces MEAN_COVERAGE and PCT_*X. This keeps every coverage-derived field on one depth
+definition and biases sensitivity slightly low (conservative) rather than high.
 """
 import math
 

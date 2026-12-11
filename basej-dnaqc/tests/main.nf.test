@@ -3,7 +3,8 @@ nextflow_pipeline {
     name "Test Workflow main.nf"
     script "main.nf"
 
-    // chr22-only test reference bundle (minibwa index, GC windows, Ginkgo 1Mb/50bp refs).
+    // chr22-only test reference bundle (bwa-mem2/bwa-mem3 index, GC windows, Ginkgo 1Mb/50bp
+    // refs). It has no ALT contigs, so the test sets bwamem3_alt = 'none'.
     // NFTEST_GENOMES_BASE points the tests at a local copy of the same bundle for development.
     def genomesBase = System.getenv("NFTEST_GENOMES_BASE") ?: "s3://bioskryb-public-data/pipeline_resources/test_genomes"
 
@@ -16,6 +17,7 @@ nextflow_pipeline {
                 workflow_id  = "test_GRCh38"
                 input_csv    = "$baseDir/tests/data/inputs/nftest_input.csv"
                 genomes_base = genomesBase
+                bwamem3_alt  = "none"
                 max_memory   = "12.GB"
                 max_cpus     = "4"
                 architecture = "x86"

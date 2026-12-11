@@ -1,5 +1,5 @@
 {
-    "$schema": "http://json-schema.org/draft-07/schema",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://github.com/BioSkryb/nf-bioskryb-utils/pipelines/basej-rnaqc/nextflow_schema.json",
     "title": "basej-rnaqc pipeline parameters",
     "description": "Single-cell RNA QC pipeline with STAR alignment, HTSeq quantification, metrics collection, and cluster QC.",
@@ -114,9 +114,9 @@
                 "n_reads": {
                     "type": "integer",
                     "description": "Number of reads to subsample for QC analysis.",
-                    "help_text": "Number of reads to analyze (default: 2,000,000). Use 0 to analyze all reads. Subsampling to 2M reads enables faster QC while maintaining statistical power.",
+                    "help_text": "Total reads to analyze per biosample, counting both mates for paired-end (default: 200,000, matching BJ-Expression). Use 0 to analyze all reads. Depth-sensitive metrics such as protein-coding genes detected and nascent RNA should only be compared between runs at the same n_reads.",
                     "fa_icon": "fas fa-random",
-                    "default": 2000000,
+                    "default": 200000,
                     "minimum": 0
                 },
                 "seqtk_sample_seed": {

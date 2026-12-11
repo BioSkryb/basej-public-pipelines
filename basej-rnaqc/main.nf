@@ -1,4 +1,5 @@
 nextflow.enable.dsl=2
+include { validateParameters } from 'plugin/nf-schema'
 
 // ============================================================================
 // BASEJ-RNAQC: Single-Cell RNA QC Pipeline
@@ -9,7 +10,8 @@ nextflow.enable.dsl=2
 
 // ============================================================================
 // PROCESS: SAMTOOLS_SUBSAMPLE_CRAM
-// Description: Calculate total reads and subsample CRAM to target (default 2M)
+// Description: Calculate total reads and subsample CRAM to target (default 200k
+//              total reads; n_reads <= 0 keeps all reads)
 //              Uses same logic as SEQKIT_SAMPLE for consistency across platforms
 // ============================================================================
 process SAMTOOLS_SUBSAMPLE_CRAM {
@@ -31,8 +33,9 @@ process SAMTOOLS_SUBSAMPLE_CRAM {
     export TOTAL_READS=\$(samtools view -c --reference '${ref_fasta}' '${cram}')
     echo "Total reads: \$TOTAL_READS"
     
-    # Calculate subsample proportion (same logic as SEQKIT_SAMPLE)
-    PROPORTION=\$(awk -v total="\$TOTAL_READS" -v target="${target_reads}" 'BEGIN { p=target/total; if(p>1) p=1; printf "%.8f", p }')
+    # Calculate subsample proportion (same logic as SEQKIT_SAMPLE).
+    # target <= 0 means "analyze all reads"; an empty CRAM is passed through as-is.
+    PROPORTION=\$(awk -v total="\$TOTAL_READS" -v target="${target_reads}" 'BEGIN { if (target <= 0 || total <= 0) p=1; else p=target/total; if(p>1) p=1; printf "%.8f", p }')
     echo "Subsample proportion: \$PROPORTION"
     
     # Construct seed argument: "seed.proportion"
@@ -111,7 +114,9 @@ process MERGE_MULTILANE_FASTQ {
 
 // ============================================================================
 // PROCESS: SEQKIT_SAMPLE
-// Description: Calculate total reads and subsample to target (default 2M)
+// Description: Calculate total reads and subsample to target (default 200k).
+//              The target counts TOTAL reads (R1 + R2 for paired-end), matching
+//              BJ-Expression's 200k; n_reads <= 0 keeps all reads.
 //              Uses seqkit sample for ARM-native performance
 // ============================================================================
 process SEQKIT_SAMPLE {
@@ -150,7 +155,8 @@ process SEQKIT_SAMPLE {
     fi
     echo "Total reads: \$TOTAL_READS"
 
-    if [ "\$TOTAL_READS" -le "${target_reads}" ]; then
+    # target <= 0 means "analyze all reads"
+    if [ "${target_reads}" -le 0 ] || [ "\$TOTAL_READS" -le "${target_reads}" ]; then
         echo "No subsampling needed, copying files..."
         cp '${r1}' '${sample_name}_subsampled_R1.fastq.gz' &
         ${copy_r2}
@@ -162,7 +168,14 @@ process SEQKIT_SAMPLE {
         seqkit sample -p \$PROPORTION -s ${seqkit_sample_seed} -j 2 \\
           -o '${sample_name}_subsampled_R1.fastq.gz' '${r1}'
         ${paired ? sample_r2 : ""}
-        export FINAL_READS=\$(zcat '${sample_name}_subsampled_R1.fastq.gz' | wc -l | awk '{print int(\$1/4)}')
+        # Count both mates so FINAL_READS is on the same basis as TOTAL_READS (R1 + R2)
+        F1=\$(zcat '${sample_name}_subsampled_R1.fastq.gz' | wc -l | awk '{print int(\$1/4)}')
+        if [ "${paired}" = "true" ]; then
+          F2=\$(zcat '${sample_name}_subsampled_R2.fastq.gz' | wc -l | awk '{print int(\$1/4)}')
+          export FINAL_READS=\$((F1 + F2))
+        else
+          export FINAL_READS=\$F1
+        fi
     fi
 
     echo "Final reads: \$FINAL_READS"
@@ -1542,12 +1555,12 @@ custom_data:
         placement: 160
       TotalReads:
         title: "Total Reads"
-        description: "Total read pairs before trimming and filtering."
+        description: "Total reads (R1 + R2) before subsampling, trimming and filtering."
         format: "{:,.0f}"
         placement: 170
       FinalReads:
         title: "Final Reads"
-        description: "Read pairs after fastp trimming."
+        description: "Reads (R1 + R2) used for QC after subsampling, before trimming."
         format: "{:,.0f}"
         placement: 180
       fastp_q30_rate:
@@ -1581,6 +1594,10 @@ EOF
 // ============================================================================
 workflow {
     main:
+    // nf-schema: validate params against this pipeline's nextflow_schema.json.
+    // Loading the plugin (conf/plugins.config) does not validate on its own.
+    validateParameters()
+
     // Validate required parameters
     if (!params.input_csv) {
         exit 1, "ERROR: --input_csv parameter is required"
@@ -1883,7 +1900,7 @@ workflow {
 // ============================================================================
 output {
     bam_files {
-        path "bam/${params.workspace}/rna/tool=star"
+        path "bam/${params.workspace}/rna/tool=star/workflow_id=${params.workflow_id}"
         index {
             path "workflow_outputs/${params.workspace}/${params.workflow_id}/index/bam.csv"
             header true

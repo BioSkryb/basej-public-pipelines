@@ -507,14 +507,16 @@ process SEQUOIA_VARIANT_PLACEMENT_BOTH {
 // ---------------------------------------------------------------------------
 // POSTPROCESS_SEQUOIA_DRAWVAFHEAT_TREE_{SNV,INDEL,BOTH}
 // VAF + digital genotype heatmap postprocessing on placed variants.
-// Input tuple: (group, placement_dirs, nr, nv, gt_files, mandatory_qc, genotype_bin).
+// Input tuple: (group, placement_dirs, nr, nv, gt_files, mandatory_qc, genotype_bin,
+// phylo_tree, phylo_placed). When placement wrote no directory (it had no variants
+// left to place), the heatmaps are drawn from the phylogeny tree + placed variants.
 // Emits individual res_* files (or a res_no_results_*.txt sentinel on skip).
 // ---------------------------------------------------------------------------
 process POSTPROCESS_SEQUOIA_DRAWVAFHEAT_TREE_SNV {
     tag "${group}"
 
     input:
-    tuple val(group), path(snv_placement_dirs), path(nr_matrix), path(nv_matrix), path(gt_files), path(mandatory_qc, stageAs: 'mandatory_qc_input.tsv'), path(genotype_bin, stageAs: 'genotype_bin_input.tsv')
+    tuple val(group), path(snv_placement_dirs), path(nr_matrix), path(nv_matrix), path(gt_files), path(mandatory_qc, stageAs: 'mandatory_qc_input.tsv'), path(genotype_bin, stageAs: 'genotype_bin_input.tsv'), path(phylo_tree, stageAs: 'phylo_tree_input.tree'), path(phylo_placed, stageAs: 'phylo_placed_variants_all_input.tsv')
 
     output:
     tuple val(group), path("res_*_SNV.*"), emit: postprocess_snv
@@ -542,9 +544,31 @@ process POSTPROCESS_SEQUOIA_DRAWVAFHEAT_TREE_SNV {
 
     echo "=== [snv] Postprocessing ==="
     real_dir=\$(ls -d output_snv_placement_*/ 2>/dev/null | head -1 || true)
+    from_phylogeny=0
     if [ -z "\${real_dir}" ]; then
-        echo "[snv] No placement directory found — skipping"
-        exit 0
+        # Placement writes no directory when it has no variants left, i.e. the
+        # phylogeny step already placed every variant (e.g. ForPhylogeny matrices).
+        # Draw the heatmaps from the phylogeny placed variants and tree instead,
+        # laid out as placement writes them (provenance column first).
+        echo "[snv] No placement directory found — using the phylogeny placed variants"
+        if [ ! -s "${phylo_placed}" ] || [ ! -s "${phylo_tree}" ]; then
+            echo "[snv] No phylogeny placed variants or tree — skipping"
+            exit 0
+        fi
+        # The heatmaps show internal-node variants only (Branch > number of tips).
+        n_tips=\$(( \$(tr -cd ',' < "${phylo_tree}" | wc -c) + 1 ))
+        n_internal=\$(awk -F'\\t' -v n="\${n_tips}" 'NR == 1 { for (i = 1; i <= NF; i++) if (\$i == "Branch") b = i; next } b && \$b + 0 > n { c++ } END { print c + 0 }' "${phylo_placed}")
+        echo "[snv] Phylogeny placed variants on internal nodes: \${n_internal} (\${n_tips} tips)"
+        if [ "\${n_internal}" -eq 0 ]; then
+            echo "[snv] No variants on internal nodes — skipping heatmap"
+            exit 0
+        fi
+        from_phylogeny=1
+        real_dir="phylogeny_placement/"
+        mkdir -p "\${real_dir}"
+        awk -F'\\t' 'BEGIN { OFS = "\\t" } NR == 1 { print "provenance", \$0; next } { print "phylogeny_filtered_variant_placement", \$0 }' \\
+            "${phylo_placed}" > "\${real_dir}${group}_snv_assigned_to_branches_selectedscheme.txt"
+        cp "${phylo_tree}" "\${real_dir}${group}_snv_tree_with_branch_length_selectedscheme.tree"
     fi
 
     file_scheme="\${real_dir}${group}_snv_assigned_to_branches_selectedscheme.txt"
@@ -571,6 +595,7 @@ process POSTPROCESS_SEQUOIA_DRAWVAFHEAT_TREE_SNV {
 
     echo "[snv] Tree file for rscript_postprocess_vaf_tree_egg.R: \${file_tree}"
 
+    set +e
     Rscript /usr/local/bin/rscript_postprocess_vaf_tree_egg.R \\
         "\${file_scheme}" \\
         "${nv_matrix}" \\
@@ -582,6 +607,17 @@ process POSTPROCESS_SEQUOIA_DRAWVAFHEAT_TREE_SNV {
         ${params.plot_tips} \\
         "${mandatory_qc}" \\
         "${genotype_bin}"
+    rc=\$?
+    set -e
+    if [ "\${rc}" -ne 0 ]; then
+        # Drawing from the phylogeny placed variants must not fail a run that
+        # used to skip the heatmaps here.
+        if [ "\${from_phylogeny}" -eq 1 ]; then
+            echo "[snv] Heatmap from the phylogeny placed variants failed (exit \${rc}) — skipping"
+            exit 0
+        fi
+        exit "\${rc}"
+    fi
 
     # Success: drop the skip sentinel and emit the result files individually.
     rm -f res_no_results_SNV.txt
@@ -597,7 +633,7 @@ process POSTPROCESS_SEQUOIA_DRAWVAFHEAT_TREE_INDEL {
     tag "${group}"
 
     input:
-    tuple val(group), path(indel_placement_dirs), path(nr_matrix), path(nv_matrix), path(gt_files), path(mandatory_qc, stageAs: 'mandatory_qc_input.tsv'), path(genotype_bin, stageAs: 'genotype_bin_input.tsv')
+    tuple val(group), path(indel_placement_dirs), path(nr_matrix), path(nv_matrix), path(gt_files), path(mandatory_qc, stageAs: 'mandatory_qc_input.tsv'), path(genotype_bin, stageAs: 'genotype_bin_input.tsv'), path(phylo_tree, stageAs: 'phylo_tree_input.tree'), path(phylo_placed, stageAs: 'phylo_placed_variants_all_input.tsv')
 
     output:
     tuple val(group), path("res_*_Indel.*"), emit: postprocess_indel
@@ -624,9 +660,28 @@ process POSTPROCESS_SEQUOIA_DRAWVAFHEAT_TREE_INDEL {
 
     echo "=== [indel] Postprocessing ==="
     real_dir=\$(ls -d output_indel_placement_*/ 2>/dev/null | head -1 || true)
+    from_phylogeny=0
     if [ -z "\${real_dir}" ]; then
-        echo "[indel] No placement directory found — skipping"
-        exit 0
+        # No placement directory: draw from the phylogeny placed variants (see SNV).
+        echo "[indel] No placement directory found — using the phylogeny placed variants"
+        if [ ! -s "${phylo_placed}" ] || [ ! -s "${phylo_tree}" ]; then
+            echo "[indel] No phylogeny placed variants or tree — skipping"
+            exit 0
+        fi
+        # The heatmaps show internal-node variants only (Branch > number of tips).
+        n_tips=\$(( \$(tr -cd ',' < "${phylo_tree}" | wc -c) + 1 ))
+        n_internal=\$(awk -F'\\t' -v n="\${n_tips}" 'NR == 1 { for (i = 1; i <= NF; i++) if (\$i == "Branch") b = i; next } b && \$b + 0 > n { c++ } END { print c + 0 }' "${phylo_placed}")
+        echo "[indel] Phylogeny placed variants on internal nodes: \${n_internal} (\${n_tips} tips)"
+        if [ "\${n_internal}" -eq 0 ]; then
+            echo "[indel] No variants on internal nodes — skipping heatmap"
+            exit 0
+        fi
+        from_phylogeny=1
+        real_dir="phylogeny_placement/"
+        mkdir -p "\${real_dir}"
+        awk -F'\\t' 'BEGIN { OFS = "\\t" } NR == 1 { print "provenance", \$0; next } { print "phylogeny_filtered_variant_placement", \$0 }' \\
+            "${phylo_placed}" > "\${real_dir}${group}_indel_assigned_to_branches_selectedscheme.txt"
+        cp "${phylo_tree}" "\${real_dir}${group}_indel_tree_with_branch_length_selectedscheme.tree"
     fi
 
     file_scheme="\${real_dir}${group}_indel_assigned_to_branches_selectedscheme.txt"
@@ -653,6 +708,7 @@ process POSTPROCESS_SEQUOIA_DRAWVAFHEAT_TREE_INDEL {
 
     echo "[indel] Tree file for rscript_postprocess_vaf_tree_egg.R: \${file_tree}"
 
+    set +e
     Rscript /usr/local/bin/rscript_postprocess_vaf_tree_egg.R \\
         "\${file_scheme}" \\
         "${nv_matrix}" \\
@@ -664,6 +720,17 @@ process POSTPROCESS_SEQUOIA_DRAWVAFHEAT_TREE_INDEL {
         ${params.plot_tips} \\
         "${mandatory_qc}" \\
         "${genotype_bin}"
+    rc=\$?
+    set -e
+    if [ "\${rc}" -ne 0 ]; then
+        # Drawing from the phylogeny placed variants must not fail a run that
+        # used to skip the heatmaps here.
+        if [ "\${from_phylogeny}" -eq 1 ]; then
+            echo "[indel] Heatmap from the phylogeny placed variants failed (exit \${rc}) — skipping"
+            exit 0
+        fi
+        exit "\${rc}"
+    fi
 
     rm -f res_no_results_Indel.txt
     mv res_composition.pdf         res_composition_vaf_Indel.pdf
@@ -678,7 +745,7 @@ process POSTPROCESS_SEQUOIA_DRAWVAFHEAT_TREE_BOTH {
     tag "${group}"
 
     input:
-    tuple val(group), path(both_placement_dirs), path(nr_matrix), path(nv_matrix), path(gt_files), path(mandatory_qc, stageAs: 'mandatory_qc_input.tsv'), path(genotype_bin, stageAs: 'genotype_bin_input.tsv')
+    tuple val(group), path(both_placement_dirs), path(nr_matrix), path(nv_matrix), path(gt_files), path(mandatory_qc, stageAs: 'mandatory_qc_input.tsv'), path(genotype_bin, stageAs: 'genotype_bin_input.tsv'), path(phylo_tree, stageAs: 'phylo_tree_input.tree'), path(phylo_placed, stageAs: 'phylo_placed_variants_all_input.tsv')
 
     output:
     tuple val(group), path("res_*_BOTH.*"), emit: postprocess_both
@@ -705,9 +772,28 @@ process POSTPROCESS_SEQUOIA_DRAWVAFHEAT_TREE_BOTH {
 
     echo "=== [both] Postprocessing ==="
     real_dir=\$(ls -d output_both_placement_*/ 2>/dev/null | head -1 || true)
+    from_phylogeny=0
     if [ -z "\${real_dir}" ]; then
-        echo "[both] No placement directory found — skipping"
-        exit 0
+        # No placement directory: draw from the phylogeny placed variants (see SNV).
+        echo "[both] No placement directory found — using the phylogeny placed variants"
+        if [ ! -s "${phylo_placed}" ] || [ ! -s "${phylo_tree}" ]; then
+            echo "[both] No phylogeny placed variants or tree — skipping"
+            exit 0
+        fi
+        # The heatmaps show internal-node variants only (Branch > number of tips).
+        n_tips=\$(( \$(tr -cd ',' < "${phylo_tree}" | wc -c) + 1 ))
+        n_internal=\$(awk -F'\\t' -v n="\${n_tips}" 'NR == 1 { for (i = 1; i <= NF; i++) if (\$i == "Branch") b = i; next } b && \$b + 0 > n { c++ } END { print c + 0 }' "${phylo_placed}")
+        echo "[both] Phylogeny placed variants on internal nodes: \${n_internal} (\${n_tips} tips)"
+        if [ "\${n_internal}" -eq 0 ]; then
+            echo "[both] No variants on internal nodes — skipping heatmap"
+            exit 0
+        fi
+        from_phylogeny=1
+        real_dir="phylogeny_placement/"
+        mkdir -p "\${real_dir}"
+        awk -F'\\t' 'BEGIN { OFS = "\\t" } NR == 1 { print "provenance", \$0; next } { print "phylogeny_filtered_variant_placement", \$0 }' \\
+            "${phylo_placed}" > "\${real_dir}${group}_both_assigned_to_branches_selectedscheme.txt"
+        cp "${phylo_tree}" "\${real_dir}${group}_both_tree_with_branch_length_selectedscheme.tree"
     fi
 
     file_scheme="\${real_dir}${group}_both_assigned_to_branches_selectedscheme.txt"
@@ -734,6 +820,7 @@ process POSTPROCESS_SEQUOIA_DRAWVAFHEAT_TREE_BOTH {
 
     echo "[both] Tree file for rscript_postprocess_vaf_tree_egg.R: \${file_tree}"
 
+    set +e
     Rscript /usr/local/bin/rscript_postprocess_vaf_tree_egg.R \\
         "\${file_scheme}" \\
         "${nv_matrix}" \\
@@ -745,6 +832,17 @@ process POSTPROCESS_SEQUOIA_DRAWVAFHEAT_TREE_BOTH {
         ${params.plot_tips} \\
         "${mandatory_qc}" \\
         "${genotype_bin}"
+    rc=\$?
+    set -e
+    if [ "\${rc}" -ne 0 ]; then
+        # Drawing from the phylogeny placed variants must not fail a run that
+        # used to skip the heatmaps here.
+        if [ "\${from_phylogeny}" -eq 1 ]; then
+            echo "[both] Heatmap from the phylogeny placed variants failed (exit \${rc}) — skipping"
+            exit 0
+        fi
+        exit "\${rc}"
+    fi
 
     rm -f res_no_results_BOTH.txt
     mv res_composition.pdf         res_composition_vaf_BOTH.pdf

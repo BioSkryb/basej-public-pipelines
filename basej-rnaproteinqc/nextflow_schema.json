@@ -1,5 +1,5 @@
 {
-    "$schema": "http://json-schema.org/draft-07/schema",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://github.com/BioSkryb/nf-bioskryb-utils/pipelines/basej-rnaproteinqc/nextflow_schema.json",
     "title": "basej-rnaproteinqc pipeline parameters",
     "description": "Single-cell RNA + protein (ADT) QC pipeline (ResolveDOGMA): STAR/HTSeq RNA metrics, antibody quantification, and CPM normalization.",

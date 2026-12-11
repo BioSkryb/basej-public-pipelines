@@ -1,33 +1,20 @@
 nextflow.enable.dsl=2
+include { validateParameters } from 'plugin/nf-schema'
 
 // ============================================================================
-// BASEJ-DNAQC: Rust DNA QC (rewrites.bio rewrite of basej-dnaqc)
+// BASEJ-DNAQC: single-cell DNA QC, FASTQ/CRAM -> dnaqc_summary Parquet
 // ============================================================================
-// End-to-end FASTQ -> dnaqc_summary Parquet:
-//   SEQKIT_SAMPLE (subsample 2M) -> FASTP_TRIM
-//   -> ALIGN_DEDUP (minibwa-rs | dupblaster | samtools sort, one fused pipe)
-//   -> RUSTQC_METRICS (single-pass Rust metrics) -> METRICS_TO_PARQUET
-//
-// Alignment uses minibwa (BWA-MEM lineage, Rust). Runs on Graviton (arm64,
-// default) via minibwa's s2n_lite scalar SW path — bit-identical to the x86 SSE
-// build; a NEON port is a later perf optimization. All BAM-derived metrics come
-// from the single-pass Rust binary. Set architecture='x86' for the SSE images.
-//
-// CNV (Ginkgo) + MultiQC parity with basej-methylqc-rs: GINKO_NOPUBLISH runs the
-// Ginkgo CNV chain (unchanged), GINKGO_BINS_TO_PARQUET writes the bin-level
-// cnv_summary Parquet, METRICS_TO_PARQUET is an aggregate collect-based writer, and
-// MULTIQC renders the QC report.
+// Subsample -> fastp -> bwa-mem3 | dupblaster | samtools sort -> bskryb-qc metrics
+// -> METRICS_TO_PARQUET, plus Ginkgo CNV (modules.nf), QC plots and MultiQC.
 // ============================================================================
 
-// Ginkgo CNV workflow (cloned config from basej-dnaqc/modules.nf)
+// Ginkgo CNV workflow
 include { GINKO_NOPUBLISH } from './modules.nf'
 
 // ============================================================================
 // PROCESS: MERGE_MULTILANE_FASTQ — concatenate multi-lane R1s / R2s per biosample
-//   Only runs for rows whose read1/read2 contain pipe-delimited ("|") paths.
 //   Lanes are staged under fixed names and concatenated in CSV order (gzip
-//   members concatenate into a valid gzip stream), so the merged R1/R2 stay
-//   pair-synchronised regardless of the original file names.
+//   members concatenate into a valid stream), so R1/R2 stay pair-synchronised.
 // ============================================================================
 process MERGE_MULTILANE_FASTQ {
     tag "${sample_name}"
@@ -67,12 +54,8 @@ process SEQKIT_SAMPLE {
     script:
     def r1 = reads[0]
     def r2 = reads[1]
-    // R1 and R2 are sampled CONCURRENTLY, splitting the task's cores between them.
-    // This was the dominant cost of the pipeline: on run 1DaSflsTOdCaHd the two
-    // sequential `seqkit sample` calls plus their sequential re-counts held the task
-    // at ~1.1 busy cores for 2.5-4.5 h per sample. Selection is per-file and seeded
-    // (-s), and seqkit draws per record in a single streaming pass, so running the
-    // mates in parallel does not change which reads are picked -- pairs stay in sync.
+    // R1 and R2 are sampled concurrently, splitting the cores between them. Selection
+    // is seeded and per-record in one streaming pass, so pairs stay in sync.
     def sample_threads = Math.max(1, (task.cpus as int).intdiv(2))
     """
     set -euo pipefail
@@ -114,11 +97,8 @@ process SEQKIT_SAMPLE {
 
 // ============================================================================
 // PROCESS: SAMTOOLS_SUBSAMPLE_CRAM — Ultima: subsample a pre-aligned CRAM to n_reads
-//   Same role as SEQKIT_SAMPLE for the FASTQ path (and same read_counts.txt format:
-//   line1 = TOTAL_READS, line2 = FINAL_READS). Counts PRIMARY records only
-//   (-F 0x900), so a supplementary alignment is not counted as an extra read.
-//   samtools -s keeps/drops whole templates by QNAME hash, so supplementaries
-//   follow their primary. Seeded and deterministic.
+//   read_counts.txt: line1 = TOTAL_READS, line2 = FINAL_READS (primary records only).
+//   samtools -s samples by QNAME hash, so supplementaries follow their primary.
 // ============================================================================
 process SAMTOOLS_SUBSAMPLE_CRAM {
     tag "${sample_name}"
@@ -157,16 +137,9 @@ process SAMTOOLS_SUBSAMPLE_CRAM {
 }
 
 // ============================================================================
-// PROCESS: CRAM_DEDUP — Ultima: decode the (subsampled) pre-aligned CRAM and re-mark
-//   duplicates, without realignment (matches basej-dnaqc's CRAM path, which keeps
-//   the vendor alignment and re-deduplicates after subsampling).
-//
-//   Re-deduplication is required: the vendor 0x400 flags were computed on the full-
-//   depth library, so after subsampling most "duplicates" no longer have their
-//   original in the set (measured: 7.4% flagged vs 0.18% real on a 500K-read Ultima
-//   subsample). samtools collate -> query-grouped stream -> dupblaster (strand-aware
-//   single-end key, the Picard fragSort equivalent) -> samtools sort. Output shape is
-//   identical to ALIGN_DEDUP (BAM+BAI, dupblaster stats TSV).
+// PROCESS: CRAM_DEDUP — Ultima: re-mark duplicates on the subsampled CRAM (no realign)
+//   The vendor 0x400 flags were computed on the full-depth library, so they are
+//   wrong after subsampling. Output matches ALIGN_DEDUP (BAM+BAI, dupblaster TSV).
 // ============================================================================
 process CRAM_DEDUP {
     tag "${sample_name}"
@@ -219,29 +192,22 @@ process FASTP_TRIM {
 
 // ============================================================================
 // PROCESS: ALIGN_DEDUP — single-pass align + mark-duplicates + coordinate sort
-//   minibwa-rs (BWA-MEM lineage, x86) -> dupblaster (streaming dedup) -> samtools sort
+//   bwa-mem3 | dupblaster | samtools sort in one streaming pipe, so only the final
+//   sorted, indexed BAM is written.
 //
-//   Everything runs in one process over a single streaming pipe, so the BAM is
-//   materialized exactly once (the final coordinate-sorted, indexed BAM). No
-//   intermediate unsorted/aligned BAM is staged between Nextflow tasks.
-//
-//   - minibwa-rs `-t` threads emit query-grouped SAM/BAM (R1/R2 contiguous), which
-//     is exactly what dupblaster consumes with no coordinate sort.
-//   - dupblaster (Fulcrum Genomics, MIT; Rust successor to samblaster / Picard
-//     MarkDuplicates) marks dups in one pass and writes uncompressed BAM (level 0)
-//     straight into the sort, avoiding a recompress round-trip. `picard-exact`
-//     gives 100% Picard orphan concordance (order-independent; we sort after).
-//     NOTE: dupblaster does not detect optical duplicates (documented drift).
-//   - samtools sort `-@` threads + `-m` per-thread memory for the coordinate sort.
-//
-//   Scoring -A1 -B4 -O6 -E1 matches BWA-MEM (Sentieon) for concordance.
+//   - -M marks shorter split hits secondary (no SA tags); <index>.alt, if staged,
+//     makes alignment ALT-aware. --bam=0 emits the query-grouped stream dupblaster needs.
+//   - -K fixes the batch size so output does not depend on -t.
+//   - dupblaster marks (does not remove) duplicates; PRESEQ filters them itself.
 // ============================================================================
 process ALIGN_DEDUP {
     tag "${sample_name}"
 
     input:
     tuple val(sample_name), path(reads)
-    tuple path(idx_mbw), path(idx_l2b)
+    // index_name: index prefix basename (genome.fa); index_files: .bwt.2bit.64/.pac/.ann/.amb.
+    // alt_file: ALT contig list, or assets/NO_FILE.alt (not ALT-aware).
+    tuple val(index_name), path(index_files, stageAs: 'aln_index/*'), path(alt_file)
     val(platform)
 
     output:
@@ -249,18 +215,22 @@ process ALIGN_DEDUP {
     tuple val(sample_name), path("${sample_name}.dupblaster.tsv"), emit: stats
 
     script:
-    def prefix = idx_mbw.baseName
-    // Split CPUs between the aligner (hot path) and the sorter; dupblaster's own
-    // IO threads sit between them and are cheap. Give the sorter ~1/4 of the cores.
+    def prefix = "aln_index/${index_name}"
+    // bwa-mem3 reads <prefix>.alt; stage the ALT list next to the index under that name.
+    def alt_link = alt_file.name != 'NO_FILE.alt'
+        ? "ln -sf ../${alt_file.name} ${prefix}.alt"
+        : ""
+    // ~1/4 of the cores to the sorter, the rest to the aligner.
     def sort_threads = Math.max(1, (task.cpus as int).intdiv(4))
     def aln_threads  = Math.max(1, (task.cpus as int) - sort_threads)
-    // ~40% of the task memory for sort buffers (split across sort threads); the
-    // aligner + dupblaster run concurrently in the same pipe and need the rest.
-    def sort_mem_mb  = Math.max(768, ((task.memory.toMega() as long) * 0.4 / sort_threads) as int)
+    // Fixed 1 GB per sort thread: task memory is mostly bwa-mem3 (the GRCh38 index alone
+    // is ~10.5 GiB); a 2M-read subsample sorts in memory, larger inputs spill to disk.
+    def sort_mem_mb  = 1024
     """
     set -euo pipefail
     export TMPDIR=\$PWD
-    minibwa-rs map -a -x sr -A1 -B4 -O6 -E1 -Y -t ${aln_threads} \\
+    ${alt_link}
+    bwa-mem3 mem --bam=0 -M -Y -K ${params.bwamem3_batch_bases} -t ${aln_threads} \\
         -R "@RG\\tID:${sample_name}\\tSM:${sample_name}\\tPL:${platform}" \\
         ${prefix} ${reads[0]} ${reads[1]} \\
       | dupblaster --single-end-strategy picard-exact --tmp-dir \$PWD \\
@@ -290,7 +260,7 @@ process GCBIAS_INDEX {
 }
 
 // ============================================================================
-// PROCESS: RUSTQC_METRICS — single-pass Rust metrics from the deduped BAM
+// PROCESS: RUSTQC_METRICS — single-pass bskryb-qc metrics from the deduped BAM
 // ============================================================================
 process RUSTQC_METRICS {
     tag "${sample_name}"
@@ -319,7 +289,6 @@ process RUSTQC_METRICS {
 
 // ============================================================================
 // PROCESS: GINKGO_BINS_TO_PARQUET — SegCopy bin-level CNV -> long-format Parquet
-//   (copied from basej-methylqc-rs; "pipeline" field set to basej-dnaqc)
 // ============================================================================
 process GINKGO_BINS_TO_PARQUET {
     tag "cnv_bins_to_parquet"
@@ -408,34 +377,13 @@ PYEOF
     """
 }
 
-// ============================================================================
-// PROCESS: GINKGO_CNV_SUMMARY — RDS-derived MAPD/SKEW metrics for QC scoring
-// ============================================================================
-process GINKGO_CNV_SUMMARY {
-    tag "ginkgo_cnv_summary"
-
-    input:
-    path(ginkgo_rds)
-
-    output:
-    path("AllSample-GinkgoSegmentSummary.txt"), emit: summary
-
-    script:
-    """
-    Rscript /usr/local/bin/cnvSummarizer.R --rds_file ${ginkgo_rds} --out_file AllSample-GinkgoSegmentSummary.txt
-    """
-}
 
 // ============================================================================
 // PROCESS: METRICS_TO_PARQUET — aggregate dnaqc_summary Parquet writer
 // ----------------------------------------------------------------------------
-// Collect-based rewrite (mirrors basej-methylqc-rs's METHYLQC_METRICS_TO_PARQUET):
-// discovers samples from the staged *.rustqc.json and merges the bskryb-qc rustqc
-// JSON (align/insert/coverage/chrM/quality-yield/gcbias/preseq/lorenz), dupblaster
-// stats (dedup_*), fastp JSON (fastp_*), read counts, and Ginkgo metrics/SegCopy/
-// CNV summary (ginkgo_*) into the SAME dnaqc_summary schema (column names +
-// types), so the Athena/Iceberg table is unchanged. Also emits the MultiQC
-// custom-content table (*_selected_metrics_mqc.txt) and a flat dnaqc_all_metrics.tsv.
+// Merges per-sample bskryb-qc JSON, dupblaster, fastp, read counts, preseq and
+// Ginkgo outputs into the dnaqc_summary schema. Also emits the MultiQC table and
+// a flat dnaqc_all_metrics.tsv.
 // ============================================================================
 process METRICS_TO_PARQUET {
     tag "metrics_to_parquet"
@@ -474,14 +422,8 @@ process METRICS_TO_PARQUET {
 // ============================================================================
 // PROCESS: QC_PLOTS — DNA QC composition + CNV quadrant plots (shared R scripts)
 // ----------------------------------------------------------------------------
-// Same R scripts and outputs as basej-dnaqc's QC_PLOTS (custom_r_qcplots image):
-//   dna_qc_plot.R            -> QC_composition.pdf/_mqc.jpg, DNA-QC_ConsensusScores*,
-//                               ConsensusScores_SummaryTableByGroup.txt
-//   function_cnv_quadrants_qc.R -> CNV-Quadrants.pdf/_mqc.jpg
-// Driven from dnaqc_all_metrics.tsv via prepare_dna_qc_plot_inputs.py (column rename
-// only). The Python verdict from METRICS_TO_PARQUET stays authoritative (Parquet,
-// per_biosample_status); the R CompositeScore is checked against it in
-// qc_score_concordance.tsv. Runs only when Ginkgo ran (the plots need SegCopy + CNV).
+// The METRICS_TO_PARQUET verdict stays authoritative; the R CompositeScore is only
+// compared against it in qc_score_concordance.tsv. Needs Ginkgo SegCopy.
 // ============================================================================
 process QC_PLOTS {
     tag "qc_plots"
@@ -539,12 +481,7 @@ process QC_PLOTS {
 }
 
 // ============================================================================
-// PROCESS: PRESEQ — library complexity via the actual preseq tool
-//   bskryb-qc's gc_extrap port is faithful GIVEN the same reads, but the minibwa
-//   BAM (-a secondary/supplementary + dupblaster-marked, not removed, dups) is a
-//   different read set than the Sentieon rmdup BAM the reference dnaqc feeds preseq,
-//   so preseq_count undershoots. Run the real preseq tool on a cleaned primary BAM
-//   for a like-for-like library-complexity number.
+// PROCESS: PRESEQ — library complexity (preseq gc_extrap) on a primary, deduped BAM
 // ============================================================================
 process PRESEQ {
     tag "${sample_name}"
@@ -588,8 +525,7 @@ process PRESEQ {
 }
 
 // ============================================================================
-// PROCESS: MULTIQC — QC report (title: basej-dnaqc)
-//   (copied from basej-methylqc-rs; title/section adjusted to basej-dnaqc)
+// PROCESS: MULTIQC — QC report
 // ============================================================================
 process MULTIQC {
     tag "multiqc"
@@ -630,7 +566,7 @@ basej-dnaqc:
   nextflow: "${nextflow_version}"
   seqkit: "2.13.0"
   fastp: "0.20.1"
-  minibwa-rs: "0.6-r416"
+  bwa-mem3: "0.16.0"
   dupblaster: "0.1.1"
   samtools-align: "1.16.1"
   bskryb-qc-package: "0.1.5"
@@ -653,10 +589,9 @@ EOF
         cat >> tool_mqc_versions.yml << EOF
   bedtools: "2.28.0"
   ginkgo: "0.0.2"
-  ginkgo-core-container: "basejumper_ginkgo_0.3.1"
-  ginkgo-parser-container: "basejumper_ginko_parser_0.2.1"
-  ginkgo-rds-metrics-container: "basejumper_ginkgo_0.3.1"
-  ginkgo-summary-container: "basejumper_custom_r_qcplots_0.3.0"
+  ginkgo-bincounts-container: "basejumper_ginkgo-bincounts_0.1.0"
+  ginkgo-call-container: "basejumper_ginkgo-call_0.1.0"
+  ginkgo-bins-parquet-container: "basejumper_custom_parabricks-metrics_1.0.3"
 EOF
     fi
 
@@ -720,15 +655,43 @@ EOF
 }
 
 // ============================================================================
+// FUNCTION: hasAlignedReads — CNV gate on a dupblaster stats TSV
+// ----------------------------------------------------------------------------
+// False only when mapped_pairs + mapped_orphans == 0. Fails open: an unreadable
+// or unexpected file keeps the cell.
+// ============================================================================
+def hasAlignedReads(stats) {
+    try {
+        def lines = stats.text.readLines().findAll { line -> line.trim() }
+        def header = lines[0].split('\t') as List
+        def row = lines[1].split('\t', -1) as List
+        def mapped = ['mapped_pairs', 'mapped_orphans'].collect { col ->
+            def i = header.indexOf(col)
+            if (i < 0 || i >= row.size()) {
+                throw new IllegalStateException("column ${col} not found")
+            }
+            row[i].trim().toLong()
+        }.sum()
+        return mapped > 0
+    } catch (Exception e) {
+        log.warn "CNV: could not read aligned-read counts from ${stats.name} (${e.message}); keeping the cell"
+        return true
+    }
+}
+
+// ============================================================================
 // WORKFLOW
 // ============================================================================
 workflow {
     main:
+    // Loading the nf-schema plugin does not validate on its own.
+    validateParameters()
+
     def resolved_pipeline_version = params.pipeline_version ?: workflow.manifest.version
     def resolved_nextflow_version = workflow.nextflow.version.toString()
     def seqkit_container = "basejumper_seqkit-2.13.0"
     def fastp_container = "quay.io/biocontainers/fastp:0.20.1--h8b12597_0"
-    def align_container = "basejumper_minibwa-rustqc_0.1.5"
+    def align_container = "basejumper_bwamem3-rustqc_0.1.2"
     def rustqc_container = "basejumper_bskryb-rustqc-x86_0.1.5"
     def metrics_container = "basejumper_custom_parabricks-metrics_1.0.3"
 
@@ -736,9 +699,8 @@ workflow {
         error "ERROR: --input_csv is required"
     }
 
-    // Platform is auto-detected from the CSV (same rule as basej-dnaqc): any row with a
-    // non-empty `cram` column makes this an Ultima run (biosampleName,cram[,crai]);
-    // otherwise Illumina/Element FASTQ (biosampleName,read1,read2). One platform per run.
+    // Any row with a non-empty `cram` column makes this an Ultima run
+    // (biosampleName,cram[,crai]); otherwise FASTQ (biosampleName,read1,read2).
     def csv_rows = file(params.input_csv, checkIfExists: true).splitCsv(header: true)
     def is_ultima = csv_rows.any { row -> row.cram?.trim() }
     log.info "basej-dnaqc: auto-detected platform: ${is_ultima ? 'Ultima (CRAM)' : 'Illumina (FASTQ)'}"
@@ -807,12 +769,27 @@ workflow {
             .map { name, r1, r2 -> tuple(name, [r1[0], r2[0]]) }
             .mix(MERGE_MULTILANE_FASTQ.out.reads)
 
-        ch_minibwa_index = Channel.value([file("${params.minibwa_index}.mbw"), file("${params.minibwa_index}.l2b")])
+        // bwa-mem3 index: [prefix basename, <prefix>.{bwt.2bit.64,pac,ann,amb}, ALT list or
+        // NO_FILE.alt]. bwamem3_alt 'none' (or empty) aligns ALT-unaware.
+        if (!params.bwamem3_index) {
+            error "ERROR: basej-dnaqc needs bwamem3_index (a bwa-mem2/bwa-mem3 index prefix, " +
+                  "e.g. .../Sequence_bwamem2/genome.fa) to align FASTQ input; genome '${params.genome}' has none in genomes.config."
+        }
+        def bwamem3_alt = (params.bwamem3_alt && params.bwamem3_alt.toString() != 'none') ? params.bwamem3_alt : null
+        log.info "basej-dnaqc: bwa-mem3 index ${params.bwamem3_index}, ALT ${bwamem3_alt ?: 'none'}, -K ${params.bwamem3_batch_bases}"
+        ch_bwamem3_index = Channel.value([
+            file(params.bwamem3_index).name,
+            ['bwt.2bit.64', 'pac', 'ann', 'amb'].collect { ext ->
+                file("${params.bwamem3_index}.${ext}", checkIfExists: true)
+            },
+            bwamem3_alt ? file(bwamem3_alt, checkIfExists: true)
+                        : file("${projectDir}/assets/NO_FILE.alt", checkIfExists: true)
+        ])
 
         // Subsample -> trim -> (align | dedup | sort in one streaming pass)
         SEQKIT_SAMPLE(ch_reads.map { s, r -> tuple(s, r, params.n_reads) }, params.seqkit_sample_seed)
         FASTP_TRIM(SEQKIT_SAMPLE.out.reads)
-        ALIGN_DEDUP(FASTP_TRIM.out.reads, ch_minibwa_index, params.platform ?: 'ILLUMINA')
+        ALIGN_DEDUP(FASTP_TRIM.out.reads, ch_bwamem3_index, params.platform ?: 'ILLUMINA')
 
         ch_bam          = ALIGN_DEDUP.out.bam
         ch_dedup_stats  = ALIGN_DEDUP.out.stats
@@ -837,7 +814,6 @@ workflow {
 
     RUSTQC_METRICS(ch_bam, ch_intervals, ch_reference, ch_gcwin)
 
-    // Library complexity via the actual preseq tool (not the bskryb-qc port)
     PRESEQ(ch_bam)
 
     // ---- Ginkgo CNV (runs for GRCh38, GRCm39, ARSUCD2 when !skip_cnv) ----
@@ -859,8 +835,21 @@ workflow {
         ch_gcref     = channel.fromPath(params.ginko_ref_dir + "GC_variable_" + params.bin_size + "_" + params.read_length + "_bwa")
         ch_boundsref = channel.fromPath(params.ginko_ref_dir + "bounds_variable_" + params.bin_size + "_" + params.read_length + "_bwa")
 
+        // Skip cells with no aligned reads: bedtools refuses their header-only BAM, and
+        // METRICS_TO_PARQUET marks them FAIL / no_reads anyway.
+        ch_bam_cnv = ch_bam
+            .join(ch_dedup_stats)
+            .filter { sample_name, _bam, _bai, stats ->
+                def keep = hasAlignedReads(stats)
+                if (!keep) {
+                    log.info "CNV: skipping ${sample_name} (no aligned reads)"
+                }
+                keep
+            }
+            .map { sample_name, bam, bai, _stats -> tuple(sample_name, bam, bai) }
+
         GINKO_NOPUBLISH(
-            ch_bam,
+            ch_bam_cnv,
             params.bin_size,
             ch_binref,
             ch_gcref,
@@ -871,15 +860,18 @@ workflow {
             params.is_haplotype
         )
 
+        // GINKGO_CALL emits nothing if it fails (ignored after retries) or never runs;
+        // fall back to the no-CNV inputs so METRICS_TO_PARQUET still runs.
         ch_ginkgo_metrics_qc = GINKO_NOPUBLISH.out.metrics
+            .ifEmpty(file("${projectDir}/assets/NO_GINKGO_METRICS"))
         ch_ginkgo_segcopy_qc = GINKO_NOPUBLISH.out.segcopy
+            .ifEmpty(file("${projectDir}/assets/NO_FILE"))
+        ch_ginkgo_cnv_summary_qc = GINKO_NOPUBLISH.out.cnv_summary
+            .ifEmpty(file("${projectDir}/assets/NO_FILE"))
 
         ch_ginkgo_rds = GINKO_NOPUBLISH.out.rds
         ch_ginkgo_segcopy = GINKO_NOPUBLISH.out.segcopy
         ch_ginkgo_cnv_plots = GINKO_NOPUBLISH.out.graph
-
-        GINKGO_CNV_SUMMARY(GINKO_NOPUBLISH.out.rds)
-        ch_ginkgo_cnv_summary_qc = GINKGO_CNV_SUMMARY.out.summary
 
         GINKGO_BINS_TO_PARQUET(
             GINKO_NOPUBLISH.out.segcopy,
@@ -985,8 +977,7 @@ workflow {
 // ============================================================================
 // OUTPUT CONFIGURATION
 // ============================================================================
-// Layout mirrors basej-dnaqc exactly so the platform (BaseJumper connector +
-// lakehouse) reads this pipeline with no special-casing:
+// Same layout as basej-dnaqc so the platform needs no special-casing:
 //   tables/<table>/workspace=/workflow_id=/biosample=/  -> Glue/Iceberg ingestion
 //   workflow_outputs/<ws>/<wf>/index/bam.csv            -> downstream BAM wiring
 //   workflow_outputs/<ws>/<wf>/reports/                  -> MultiQC report
@@ -994,7 +985,7 @@ workflow {
 // ============================================================================
 output {
     bam_files {
-        path "bam/${params.workspace}/dna/tool=minibwa-rs/pipeline=dnaqc"
+        path "bam/${params.workspace}/dna/tool=bwa-mem3/pipeline=dnaqc/workflow_id=${params.workflow_id}"
         index {
             path "workflow_outputs/${params.workspace}/${params.workflow_id}/index/bam.csv"
             header true
@@ -1005,7 +996,7 @@ output {
              pipeline: workflow.manifest.name,
              molecule_type: "dna",
              artifact: "bam",
-             tool: "minibwa-rs",
+             tool: "bwa-mem3",
              reference: params.genome
     }
 
@@ -1053,7 +1044,7 @@ output {
     }
 
     // Per-biosample dnaqc_summary parquet -> Athena/Iceberg via the Glue job.
-    // MUST land at the bucket-root `tables/` prefix (same as basej-dnaqc).
+    // Must land at the bucket-root `tables/` prefix.
     dnaqc_summary {
         path "tables"
         tags workspace: params.workspace,
@@ -1065,7 +1056,7 @@ output {
              reference: params.genome
     }
 
-    // Flat TSV mirroring the parquet schema (nf-test / parity validation)
+    // Flat TSV mirroring the parquet schema
     dnaqc_summary_tsv {
         path "workflow_outputs/${params.workspace}/${params.workflow_id}/metrics/qc_metrics"
         tags workspace: params.workspace,
@@ -1122,7 +1113,7 @@ output {
              tool: "ginkgo"
     }
 
-    // Composition / consensus-score / CNV-quadrant plots (same layout as basej-dnaqc)
+    // Composition / consensus-score / CNV-quadrant plots
     qc_plots {
         path "workflow_outputs/${params.workspace}/${params.workflow_id}/qc_plots"
         tags workspace: params.workspace,

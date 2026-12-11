@@ -1,10 +1,9 @@
 {
-    "$schema": "http://json-schema.org/draft-07/schema",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://github.com/BioSkryb/basej-public-pipelines/basej-dnaqc/nextflow_schema.json",
     "title": "basej-dnaqc pipeline parameters",
-    "description": "Single-pass Rust single-cell DNA QC (rewrites.bio rewrite of basej-dnaqc): seqkit subsample + fastp + minibwa + dupblaster + bskryb-qc. x86, no Sentieon license.",
+    "description": "Single-pass Rust single-cell DNA QC (rewrites.bio rewrite of basej-dnaqc): seqkit subsample + fastp + bwa-mem3 + dupblaster + bskryb-qc. x86, no Sentieon license.",
     "type": "object",
-    "additionalProperties": false,
     "definitions": {
         "input_output_options": {
             "title": "Input/output options",
@@ -54,9 +53,20 @@
                     "default": "GRCh38",
                     "description": "Reference genome key from conf/genomes.config."
                 },
-                "minibwa_index": {
+                "bwamem3_index": {
                     "type": "string",
-                    "description": "minibwa index prefix (.mbw + .l2b), built once with minibwa-rs index."
+                    "description": "bwa-mem3 index prefix (<prefix>.bwt.2bit.64, .pac, .ann, .amb). A bwa-mem2 index is reused as-is."
+                },
+                "bwamem3_alt": {
+                    "type": "string",
+                    "description": "ALT contig list staged as <bwamem3_index>.alt so bwa-mem3 is ALT-aware (as Sentieon is on the GATK bundle). 'none' aligns ALT-unaware."
+                },
+                "bwamem3_batch_bases": {
+                    "type": "integer",
+                    "minimum": 1000000,
+                    "maximum": 2147483647,
+                    "default": 80000000,
+                    "description": "bwa-mem3 -K: bases per batch. Pins output independent of thread count; the default reproduces Sentieon's effective batch size in basej-dnaqc. Values above 2147483647 overflow and are ignored by bwa, so they are rejected."
                 },
                 "intervals": {
                     "type": "string",

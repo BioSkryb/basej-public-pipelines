@@ -29,10 +29,11 @@ nextflow_pipeline {
                 { assert workflow.success },
 
                 // VCF output. The tool= segment carries the model type as well as
-                // the DV version, so bioskrybv1 and bioskrybv2 runs over the same
-                // biosamples land in separate prefixes instead of overwriting.
+                // the DV version, and the workflow_id= segment separates runs, so
+                // neither a bioskrybv1/bioskrybv2 pair nor two runs of the same
+                // model over the same biosamples overwrite each other.
                 {
-                    def vcfDir = "${outputDir}/vcf/demo/dna/tool=deepvariant-1.8.0-bioskrybv1"
+                    def vcfDir = "${outputDir}/vcf/demo/dna/tool=deepvariant-1.8.0-bioskrybv1/workflow_id=test_dv_GRCh38"
                     assert path("${vcfDir}/ResolveOMEv2.0-384-WGS-B4_deepvariant.vcf.gz").exists()
                     assert path("${vcfDir}/ResolveOMEv2.0-384-WGS-B4_deepvariant.vcf.gz.tbi").exists()
                 },
